@@ -1,0 +1,22 @@
+[package]
+name = "rules"
+description = "Cleanup Rules and Suggestions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shifttree-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com", "Win32_Storage_FileSystem"]
+
+[dev-dependencies]
+scan-walk.workspace = true
+
+[lints]
+workspace = true

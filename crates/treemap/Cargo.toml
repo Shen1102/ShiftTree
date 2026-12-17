@@ -1,0 +1,16 @@
+[package]
+name = "treemap"
+description = "Treemap layout: squarified, nested, culled, ready to draw (docs/adr/0005)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shifttree-core.workspace = true
+
+[dev-dependencies]
+zstd = "0.13"
+
+[lints]
+workspace = true

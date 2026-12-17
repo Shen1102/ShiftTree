@@ -1,0 +1,18 @@
+[package]
+name = "dupes"
+description = "Duplicate files in a Scan: same size, then a quick fingerprint, then an exact hash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shifttree-core.workspace = true
+blake3 = "1"
+rayon = "1"
+
+[dev-dependencies]
+scan-walk.workspace = true
+
+[lints]
+workspace = true

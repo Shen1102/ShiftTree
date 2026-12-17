@@ -1,0 +1,1378 @@
+//! The ShiftTree app: Tauri commands over the Rust core. The UI only renders what
+//! these return (docs/adr/0002).
+
+mod drives;
+mod saved;
+mod view;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Instant;
+
+use scan_walk::RowKind;
+use serde::{Deserialize, Serialize};
+use shifttree_core::{EntryId, SizeKind, Tree};
+use shifttree_scan::client::{Launch, Outcome, ScanError, Scanner, Update};
+use shifttree_scan::protocol::Mode;
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_opener::OpenerExt;
+
+/// The most recent Tree, the cancel switch of a Scan in progress, and the admin
+/// Scanner, kept for the whole app session so UAC asks only once (docs/adr/0003).
+#[derive(Default)]
+struct AppState {
+    tree: Mutex<Option<Arc<Tree>>>,
+    cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Held for the length of each Fast Scan, so a second one waits rather than
+    /// asking UAC again.
+    admin: Arc<Mutex<Option<Scanner>>>,
+    /// The user said no to UAC; don't ask again until the app restarts.
+    admin_declined: Arc<AtomicBool>,
+    /// The Cleanup Rules and Protected Paths, looked up once.
+    /// Looked up again at the start of each Scan, so edits to `rules.toml` count.
+    rules: Mutex<Option<Rules>>,
+    /// The saved Scans in the data folder.
+    store: Mutex<Option<Arc<shifttree_core::LocalSnapshotStore>>>,
+    /// The Suggestions for the Tree they were made from. A `Weak` keeps that Tree's
+    /// address from being reused by a later one, without keeping its memory.
+    suggestions: ForTree<Found>,
+    /// Per Entry of that Tree: reclaimable space, hatched in the treemap.
+    reclaim: ForTree<Arc<[bool]>>,
+    /// The last duplicates found, for the Tree they were found in.
+    dupes: ForTree<Vec<dupes::DupGroup>>,
+    /// The cancel switch of a duplicate search in progress.
+    dupes_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// The cancel switch of a delete in progress.
+    delete_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+type Found = Arc<Vec<rules::Suggestion>>;
+/// Something worked out for one Tree, kept until the next.
+type ForTree<T> = Mutex<Option<(Weak<Tree>, T)>>;
+
+/// The Cleanup Rules, this computer's Protected Paths, and what was wrong with the
+/// user's `rules.toml`, if anything.
+struct RulesNow {
+    rules: rules::RuleSet,
+    protected: rules::Protected,
+    error: Option<String>,
+}
+type Rules = Arc<RulesNow>;
+
+/// The built-in Cleanup Rules plus the user's own from `rules.toml` in the data folder
+/// (docs/cleanup-rules.md), and the Protected Paths, which include the data folder.
+fn rules_of(state: &AppState) -> Rules {
+    let mut slot = lock(&state.rules);
+    if let Some(r) = slot.as_ref() {
+        return r.clone();
+    }
+    let data = saved::data_dir();
+    #[cfg(windows)]
+    let (vars, places) = (
+        rules::Vars::of_this_computer(),
+        rules::Places::of_this_computer(vec![(data.clone(), "ShiftTree's data folder".into())]),
+    );
+    #[cfg(not(windows))]
+    let (vars, places) = (rules::Vars::default(), rules::Places::default());
+    let builtin = rules::RuleSet::builtin(&vars);
+    let (rules, error) = match std::fs::read_to_string(data.join("rules.toml")) {
+        Ok(text) => {
+            let (r, e) = builtin.with_user_text(&text, &vars);
+            (r, e.map(|e| format!("Your rules.toml was not used: {e}")))
+        }
+        Err(_) => (builtin, None),
+    };
+    let r = Arc::new(RulesNow {
+        rules,
+        protected: rules::Protected::new(&places),
+        error,
+    });
+    *slot = Some(r.clone());
+    r
+}
+
+/// The Snapshot store in the data folder, opened on first use.
+fn store_of(state: &AppState) -> Result<Arc<shifttree_core::LocalSnapshotStore>, String> {
+    let mut slot = lock(&state.store);
+    if let Some(s) = slot.as_ref() {
+        return Ok(s.clone());
+    }
+    let s = Arc::new(saved::open_store().map_err(|e| format!("Saved scans can't be kept: {e}"))?);
+    *slot = Some(s.clone());
+    Ok(s)
+}
+
+/// The Suggestions for `tree`, worked out once per Scan.
+fn suggestions_for(state: &AppState, tree: &Arc<Tree>) -> Arc<Vec<rules::Suggestion>> {
+    if let Some((k, s)) = lock(&state.suggestions).as_ref()
+        && std::ptr::eq(k.as_ptr(), Arc::as_ptr(tree))
+    {
+        return s.clone();
+    }
+    let r = rules_of(state);
+    let s = Arc::new(rules::suggest(tree, &r.rules, &r.protected));
+    *lock(&state.suggestions) = Some((Arc::downgrade(tree), s.clone()));
+    s
+}
+
+/// Which Entries of `tree` ShiftTree could free: its Safe and Caution Suggestions
+/// (not those for a tool, not Don't Touch) and everything inside them.
+fn reclaim_for(state: &AppState, tree: &Arc<Tree>) -> Arc<[bool]> {
+    if let Some((k, m)) = lock(&state.reclaim).as_ref()
+        && std::ptr::eq(k.as_ptr(), Arc::as_ptr(tree))
+    {
+        return m.clone();
+    }
+    let items: Vec<EntryId> = suggestions_for(state, tree)
+        .iter()
+        .filter(|s| s.command.is_none() && s.risk != rules::Risk::DontTouch)
+        .map(|s| s.entry)
+        .collect();
+    let m: Arc<[bool]> = treemap::reclaimable(tree, &items).into();
+    *lock(&state.reclaim) = Some((Arc::downgrade(tree), m.clone()));
+    m
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One row of the live preview (docs/adr: Walk Scan only).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewRow {
+    name: String,
+    /// `folder`, `loose` (files directly in the scanned folder) or `other`.
+    kind: &'static str,
+    on_disk: u64,
+    logical: u64,
+    files: u64,
+    done: bool,
+}
+
+/// How often the Walk Scan's live preview is refreshed.
+const PREVIEW_MS: u32 = 1000;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    entries: u64,
+    elapsed_ms: u64,
+    /// What `entries` counts up to (Fast Scan); 0 when unknown.
+    total: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanSummary {
+    root_id: u32,
+    path: String,
+    entries: usize,
+    files: u64,
+    on_disk: u64,
+    logical: u64,
+    /// Folders that could not be read, at most `MAX_SKIPPED_SHOWN`.
+    skipped: Vec<SkippedFolder>,
+    /// Something in the Scan could not be counted (the root is Incomplete).
+    incomplete: bool,
+    /// The drive's size and free space, when a whole drive was scanned.
+    drive_total: Option<u64>,
+    drive_free: Option<u64>,
+    skipped_total: usize,
+    elapsed_ms: u64,
+    /// `fast` (read the MFT), `walk` (listed every folder) or `saved` (opened from a saved Scan).
+    mode: &'static str,
+    /// Why a Fast Scan was not used, when one was wanted.
+    note: Option<String>,
+    /// MFT records a Fast Scan had to skip.
+    damaged_records: u64,
+    /// When the Scan was made, if it was opened from a saved one (Unix seconds).
+    saved_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SkippedFolder {
+    path: String,
+    /// e.g. "access denied".
+    reason: String,
+}
+
+const MAX_SKIPPED_SHOWN: usize = 50;
+
+#[tauri::command]
+fn drives() -> Vec<drives::Drive> {
+    drives::list()
+}
+
+#[tauri::command]
+async fn scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ScanSummary, String> {
+    let app2 = app.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(previous) = lock(&state.cancel).replace(cancel.clone()) {
+        previous.store(true, Ordering::Relaxed);
+    }
+    let started = Instant::now();
+    // Each Scan picks up edits to rules.toml.
+    *lock(&state.rules) = None;
+    let exe = scanner_exe()?;
+    let root = PathBuf::from(&path);
+
+    // Whole NTFS drives get a Fast Scan from the admin Scanner (docs/adr/0004);
+    // everything else, and any Fast Scan that can't run, gets a Walk Scan.
+    let wants_fast =
+        drives::is_drive_root(&path) && drives::file_system(&path).as_deref() == Some("NTFS");
+    let admin = state.admin.clone();
+    let declined = state.admin_declined.clone();
+
+    // Scans run in a separate Scanner process (docs/adr/0003): if one crashes,
+    // this window keeps working and keeps the last good Scan.
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let progress = |u: Update| match u {
+            Update::Progress(p) => {
+                let _ = app.emit(
+                    "scan-progress",
+                    Progress {
+                        entries: p.entries,
+                        elapsed_ms: p.elapsed_ms,
+                        total: p.total,
+                    },
+                );
+            }
+            Update::Preview(rows) => {
+                let rows: Vec<PreviewRow> = rows
+                    .into_iter()
+                    .map(|r| PreviewRow {
+                        name: r.name,
+                        kind: match r.kind {
+                            RowKind::Folder => "folder",
+                            RowKind::LooseFiles => "loose",
+                            RowKind::Other => "other",
+                        },
+                        on_disk: r.on_disk,
+                        logical: r.logical,
+                        files: r.files,
+                        done: r.done,
+                    })
+                    .collect();
+                let _ = app.emit("scan-preview", rows);
+            }
+        };
+        let mut note = None;
+        if wants_fast {
+            match fast_scan(&exe, &admin, &declined, &root, &cancel, progress) {
+                Ok(r) => return Ok((r, "fast", None)),
+                Err(ScanError::Cancelled) => return Err(ScanError::Cancelled),
+                Err(e) => note = Some(fallback_note(&e)),
+            }
+        }
+        let mut scanner = Scanner::start(&exe, Launch::Normal)?;
+        let r = scanner.scan(&root, Mode::Walk, 0, PREVIEW_MS, &cancel, progress)?;
+        Ok((r, "walk", note))
+    })
+    .await;
+    let (result, mode, note) = match result {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(e.to_string()),
+        Err(e) => return Err(format!("The scan stopped unexpectedly: {e}")),
+    };
+    let t = result.tree;
+    let root = t.root();
+    let drive = drives::is_drive_root(&path)
+        .then(|| {
+            let letter = path.get(..2)?.to_ascii_uppercase();
+            drives::list().into_iter().find(|d| {
+                d.path
+                    .get(..2)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&letter))
+            })
+        })
+        .flatten();
+    let summary = ScanSummary {
+        root_id: root.index(),
+        path,
+        entries: t.len(),
+        files: t.file_count(root),
+        on_disk: t.size(root, SizeKind::OnDisk),
+        logical: t.size(root, SizeKind::Logical),
+        skipped: result
+            .skipped
+            .iter()
+            .take(MAX_SKIPPED_SHOWN)
+            .map(|s| SkippedFolder {
+                path: s.path.display().to_string(),
+                reason: s.reason.clone(),
+            })
+            .collect(),
+        incomplete: t.is_incomplete(root),
+        drive_total: drive.as_ref().map(|d| d.total),
+        drive_free: drive.as_ref().map(|d| d.free),
+        skipped_total: result.skipped_total as usize,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        mode,
+        note,
+        damaged_records: result.damaged_records,
+        saved_at: None,
+    };
+    let t = Arc::new(t);
+    *lock(&state.tree) = Some(t.clone());
+    match store_of(&state) {
+        Ok(store) => {
+            std::thread::spawn(move || save_and_compare(&app2, &store, &t));
+        }
+        Err(e) => {
+            let _ = app2.emit(
+                "scan-saved",
+                Saved {
+                    ok: false,
+                    message: e,
+                },
+            );
+        }
+    }
+    Ok(summary)
+}
+
+/// Whether a Scan was saved, for a quiet line on the page.
+#[derive(Clone, Serialize)]
+struct Saved {
+    ok: bool,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeRow {
+    path: String,
+    /// "grew", "shrank", "added" or "removed".
+    status: &'static str,
+    old: u64,
+    new: u64,
+}
+
+/// What changed since the last saved Scan of the same place.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Changes {
+    /// When the earlier Scan was made (Unix seconds).
+    since: u64,
+    before: u64,
+    after: u64,
+    /// The biggest notable changes (`Comparison::notable`).
+    top: Vec<ChangeRow>,
+    /// How many notable changes there were in all.
+    count: usize,
+}
+
+/// At most this many changes are listed.
+const CHANGES_SHOWN: usize = 50;
+
+/// Saves the Scan just made, then compares it with the last saved one of the same
+/// place (in the background: the results are already on screen).
+fn save_and_compare(app: &AppHandle, store: &shifttree_core::LocalSnapshotStore, t: &Tree) {
+    let previous = store
+        .list(t.volume())
+        .ok()
+        .and_then(|l| l.into_iter().next());
+    let saved = match store.save_tree(t, saved::now()) {
+        Ok(_) => Saved {
+            ok: true,
+            message: "Saved".into(),
+        },
+        Err(shifttree_core::SnapshotError::NoRoom { free }) => Saved {
+            ok: false,
+            message: format!(
+                "This scan wasn't saved: its drive has {:.1} GB free and ShiftTree leaves at least {} GB. Choose where scans are kept on the start screen.",
+                free as f64 / f64::from(1u32 << 30),
+                saved::KEEP_FREE >> 30
+            ),
+        },
+        Err(e) => Saved {
+            ok: false,
+            message: format!("This scan wasn't saved: {e}"),
+        },
+    };
+    let _ = app.emit("scan-saved", saved);
+    let Some(previous) = previous else { return };
+    let Ok(old) = store.load(&previous) else {
+        return;
+    };
+    let c = shifttree_core::compare(&old.tree, t);
+    let notable: Vec<_> = c.notable().collect();
+    let _ = app.emit(
+        "scan-changes",
+        Changes {
+            since: previous.taken_at,
+            before: old.tree.size(old.tree.root(), SizeKind::OnDisk),
+            after: t.size(t.root(), SizeKind::OnDisk),
+            count: notable.len(),
+            top: notable
+                .iter()
+                .take(CHANGES_SHOWN)
+                .map(|ch| ChangeRow {
+                    path: ch.path.clone(),
+                    status: match ch.status {
+                        shifttree_core::ChangeStatus::Grew => "grew",
+                        shifttree_core::ChangeStatus::Shrank => "shrank",
+                        shifttree_core::ChangeStatus::Added => "added",
+                        shifttree_core::ChangeStatus::Removed => "removed",
+                    },
+                    old: ch.old,
+                    new: ch.new,
+                })
+                .collect(),
+        },
+    );
+}
+
+/// One saved Scan, for the start screen.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedScan {
+    path: String,
+    taken_at: u64,
+    bytes: u64,
+    pinned: bool,
+}
+
+/// The newest saved Scan of each place, newest first (at most 8).
+#[tauri::command]
+fn recent_scans(state: State<'_, AppState>) -> Result<Vec<SavedScan>, String> {
+    let store = store_of(&state)?;
+    let mut out: Vec<SavedScan> = Vec::new();
+    for i in store.list_all().map_err(|e| e.to_string())? {
+        if out.len() < 8 && !out.iter().any(|s| s.path.eq_ignore_ascii_case(&i.volume)) {
+            out.push(SavedScan {
+                path: i.volume,
+                taken_at: i.taken_at,
+                bytes: i.bytes,
+                pinned: i.pinned,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Opens a saved Scan in place of the current one.
+#[tauri::command]
+async fn open_saved(
+    state: State<'_, AppState>,
+    path: String,
+    taken_at: u64,
+) -> Result<ScanSummary, String> {
+    let started = Instant::now();
+    let store = store_of(&state)?;
+    let info = store
+        .list(&path)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|i| i.taken_at == taken_at)
+        .ok_or("That saved scan is no longer there")?;
+    let snap = tauri::async_runtime::spawn_blocking(move || store.load(&info))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("That saved scan can't be opened: {e}"))?;
+    let t = snap.tree;
+    let root = t.root();
+    let summary = ScanSummary {
+        root_id: root.index(),
+        path: if drives::is_drive_root(&format!("{path}\\")) {
+            format!("{path}\\")
+        } else {
+            path
+        },
+        entries: t.len(),
+        files: t.file_count(root),
+        on_disk: t.size(root, SizeKind::OnDisk),
+        logical: t.size(root, SizeKind::Logical),
+        skipped: Vec::new(),
+        incomplete: t.is_incomplete(root),
+        drive_total: None,
+        drive_free: None,
+        skipped_total: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        mode: "saved",
+        note: None,
+        damaged_records: 0,
+        saved_at: Some(snap.taken_at),
+    };
+    *lock(&state.tree) = Some(Arc::new(t));
+    Ok(summary)
+}
+
+/// The data folder, its drive's free space, and the least kept free there.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DataFolder {
+    path: String,
+    is_default: bool,
+    free: Option<u64>,
+    keep_free: u64,
+}
+
+#[tauri::command]
+fn data_folder() -> DataFolder {
+    let path = saved::data_dir();
+    let _ = std::fs::create_dir_all(&path);
+    DataFolder {
+        free: recycle::drive_free(&path).map(|(_, f)| f),
+        is_default: path == saved::default_dir(),
+        path: path.display().to_string(),
+        keep_free: saved::KEEP_FREE,
+    }
+}
+
+/// Keeps saved Scans and `rules.toml` in `path` from now on (null: the default).
+#[tauri::command]
+fn set_data_folder(state: State<'_, AppState>, path: Option<String>) -> Result<DataFolder, String> {
+    saved::set_data_dir(path.as_deref().map(std::path::Path::new)).map_err(|e| e.to_string())?;
+    *lock(&state.store) = None;
+    *lock(&state.rules) = None;
+    Ok(data_folder())
+}
+
+/// A Fast Scan through the admin Scanner, started (one UAC prompt) on first use.
+fn fast_scan(
+    exe: &std::path::Path,
+    admin: &Mutex<Option<Scanner>>,
+    declined: &AtomicBool,
+    root: &std::path::Path,
+    cancel: &AtomicBool,
+    progress: impl FnMut(Update),
+) -> Result<Outcome, ScanError> {
+    let mut slot = lock(admin);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ScanError::Cancelled); // a newer Scan replaced this one while it waited
+    }
+    if slot.as_ref().is_some_and(|s| !s.is_alive()) {
+        *slot = None;
+    }
+    if slot.is_none() {
+        if declined.load(Ordering::Relaxed) {
+            return Err(ScanError::ElevationDeclined);
+        }
+        match Scanner::start(exe, Launch::Elevated) {
+            Ok(s) => *slot = Some(s),
+            Err(e) => {
+                if matches!(e, ScanError::ElevationDeclined) {
+                    declined.store(true, Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let Some(scanner) = slot.as_mut() else {
+        return Err(ScanError::ScannerStopped);
+    };
+    let r = scanner.scan(root, Mode::Fast, 0, 0, cancel, progress);
+    if matches!(r, Err(ScanError::ScannerStopped | ScanError::BadResult(_))) {
+        *slot = None; // start a fresh one next time
+    }
+    r
+}
+
+/// The one line shown when a Fast Scan was wanted but a Walk Scan ran instead.
+fn fallback_note(e: &ScanError) -> String {
+    match e {
+        ScanError::ElevationDeclined => {
+            "Walk Scan used: Fast Scan needs admin rights, and the request was declined.".into()
+        }
+        e => format!("Walk Scan used: Fast Scan could not run ({e})."),
+    }
+}
+
+/// `shifttree-scan.exe` sits next to the app's own exe (built by
+/// `beforeDevCommand` / `beforeBuildCommand`, or bundled alongside it).
+fn scanner_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("shifttree-scan.exe")))
+        .ok_or("Can't tell where the app is installed")?;
+    if exe.is_file() {
+        Ok(exe)
+    } else {
+        Err(format!(
+            "The scanner is missing: {} (build it with `cargo build -p shifttree-scan`)",
+            exe.display()
+        ))
+    }
+}
+
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppState>) {
+    if let Some(c) = lock(&state.cancel).as_ref() {
+        c.store(true, Ordering::Relaxed);
+    }
+}
+
+fn current_tree(state: &AppState) -> Result<Arc<Tree>, String> {
+    lock(&state.tree)
+        .clone()
+        .ok_or_else(|| "Nothing has been scanned yet".to_string())
+}
+
+fn size_kind(by: &str) -> SizeKind {
+    if by == "logical" {
+        SizeKind::Logical
+    } else {
+        SizeKind::OnDisk
+    }
+}
+
+/// The treemap of folder `id` for a `width` × `height` view (CSS px), in the
+/// binary layout of `treemap::encode` (docs/adr/0005).
+#[tauri::command]
+fn treemap(
+    state: State<'_, AppState>,
+    id: u32,
+    by: String,
+    width: f32,
+    height: f32,
+    filter: Option<TypeFilter>,
+    rule: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let tree = current_tree(&state)?;
+    let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    let only = rule.map(|r| {
+        suggestions_for(&state, &tree)
+            .iter()
+            .filter(|s| s.rule == r)
+            .map(|s| s.entry)
+            .collect()
+    });
+    let opts = treemap::Options {
+        only,
+        reclaim: Some(reclaim_for(&state, &tree)),
+        width: width.clamp(0.0, 16_384.0),
+        height: height.clamp(0.0, 16_384.0),
+        by: size_kind(&by),
+        filter: filter.map(TypeFilter::into_filter).transpose()?,
+        ..treemap::Options::default()
+    };
+    let layout = treemap::layout(&tree, folder, &opts);
+    Ok(tauri::ipc::Response::new(treemap::encode(&tree, &layout)))
+}
+
+/// A file-type filter from the page: a group (its number in `treemap::Group`), and
+/// optionally one extension in it ("" for files without one).
+#[derive(Deserialize)]
+struct TypeFilter {
+    group: u8,
+    ext: Option<String>,
+}
+
+impl TypeFilter {
+    fn into_filter(self) -> Result<treemap::Filter, String> {
+        let group = *treemap::Group::ALL
+            .get(usize::from(self.group))
+            .ok_or("Unknown file type")?;
+        Ok(match self.ext {
+            None => treemap::Filter::group(group),
+            Some(e) if e.is_empty() => treemap::Filter::ext(group, treemap::Ext::None),
+            Some(e) => treemap::Filter::ext(group, treemap::Ext::Named(e.to_ascii_lowercase())),
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtRow {
+    /// The extension without the dot; empty unless `kind` is "named".
+    ext: String,
+    /// "named", "none" (no extension), "rest" (the smaller extensions summed) or
+    /// "folder" (space folders take themselves).
+    kind: &'static str,
+    size: u64,
+    files: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupRow {
+    group: u8,
+    size: u64,
+    files: u64,
+    exts: Vec<ExtRow>,
+}
+
+/// Space by file type under folder `id` (the Types panel).
+#[tauri::command]
+fn types(state: State<'_, AppState>, id: u32, by: String) -> Result<Vec<GroupRow>, String> {
+    let tree = current_tree(&state)?;
+    let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    let b = treemap::breakdown(&tree, folder, size_kind(&by));
+    Ok(b.groups
+        .into_iter()
+        .map(|g| GroupRow {
+            group: g.group as u8,
+            size: g.size,
+            files: g.files,
+            exts: g
+                .exts
+                .into_iter()
+                .map(|e| {
+                    let (ext, kind) = match e.ext {
+                        treemap::Ext::Named(n) => (n, "named"),
+                        treemap::Ext::None => (String::new(), "none"),
+                        treemap::Ext::Rest => (String::new(), "rest"),
+                        treemap::Ext::FolderData => (String::new(), "folder"),
+                    };
+                    ExtRow {
+                        ext,
+                        kind,
+                        size: e.size,
+                        files: e.files,
+                    }
+                })
+                .collect(),
+        })
+        .collect())
+}
+
+/// At most this many files in the filtered list.
+const FILTERED_LIMIT: usize = 1000;
+
+/// The largest files of one type under folder `id`, with their paths.
+#[tauri::command]
+fn files_of_type(
+    state: State<'_, AppState>,
+    id: u32,
+    by: String,
+    filter: TypeFilter,
+) -> Result<Vec<Described>, String> {
+    let tree = current_tree(&state)?;
+    let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    let filter = filter.into_filter()?;
+    Ok(
+        treemap::largest(&tree, folder, size_kind(&by), &filter, FILTERED_LIMIT)
+            .into_iter()
+            .map(|e| Described {
+                row: view::row(&tree, e),
+                path: tree.path(e),
+            })
+            .collect(),
+    )
+}
+
+/// At most this many items listed per Cleanup Rule.
+const CLEANUP_LIMIT: usize = 500;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanupItem {
+    row: view::Row,
+    path: String,
+    risk: &'static str,
+    /// Why the risk is higher than the rule's.
+    warnings: Vec<String>,
+    /// When anything in it last changed (Unix seconds), if known.
+    modified: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanupGroup {
+    rule: String,
+    name: String,
+    risk: &'static str,
+    why: String,
+    command: Option<String>,
+    size: u64,
+    count: usize,
+    more: usize,
+    items: Vec<CleanupItem>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Cleanup {
+    /// What was wrong with the user's `rules.toml` (then only built-in rules are used).
+    rule_error: Option<String>,
+    groups: Vec<CleanupGroup>,
+    safe: u64,
+    caution: u64,
+    tools: u64,
+    dont_touch: u64,
+}
+
+fn risk_name(r: rules::Risk) -> &'static str {
+    match r {
+        rules::Risk::Safe => "safe",
+        rules::Risk::Caution => "caution",
+        rules::Risk::DontTouch => "dont-touch",
+    }
+}
+
+/// What the Cleanup Rules found in the whole Scan (the Cleanup tab).
+#[tauri::command]
+async fn cleanup(state: State<'_, AppState>) -> Result<Cleanup, String> {
+    let tree = current_tree(&state)?;
+    let found = suggestions_for(&state, &tree);
+    let r = rules_of(&state);
+    let rules = &r.rules;
+    let now = u32::try_from(saved::now()).unwrap_or(u32::MAX);
+    let s = rules::summarize(rules, found.as_ref().clone(), CLEANUP_LIMIT, now);
+    Ok(Cleanup {
+        rule_error: r.error.clone(),
+        safe: s.safe,
+        caution: s.caution,
+        tools: s.tools,
+        dont_touch: s.dont_touch,
+        groups: s
+            .groups
+            .into_iter()
+            .map(|g| CleanupGroup {
+                rule: g.rule,
+                name: g.name,
+                risk: risk_name(g.risk),
+                why: g.why,
+                command: g.command,
+                size: g.size,
+                count: g.count,
+                more: g.more,
+                items: g
+                    .items
+                    .into_iter()
+                    .map(|i| CleanupItem {
+                        row: view::row(&tree, i.entry),
+                        path: tree.path(i.entry),
+                        risk: risk_name(i.risk),
+                        warnings: i.warnings,
+                        modified: i.modified,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+/// What is ticked in the Cleanup tab (`rules::Picks`).
+#[derive(Deserialize)]
+struct PicksArg {
+    rules: Vec<String>,
+    add: Vec<u32>,
+    remove: Vec<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewItem {
+    row: view::Row,
+    path: String,
+    risk: &'static str,
+    rule: String,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveFree {
+    root: String,
+    free: u64,
+}
+
+/// The Review screen: exactly what a delete of these ticks would move.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Review {
+    count: usize,
+    safe: u64,
+    caution: u64,
+    /// The largest `limit` items.
+    items: Vec<ReviewItem>,
+    drives: Vec<DriveFree>,
+}
+
+/// What the ticks in the Cleanup tab add up to; with `limit` > 0, also the items
+/// themselves (biggest first) and the drives they are on.
+#[tauri::command]
+async fn review(
+    state: State<'_, AppState>,
+    picks: PicksArg,
+    limit: usize,
+) -> Result<Review, String> {
+    let tree = current_tree(&state)?;
+    let found = suggestions_for(&state, &tree);
+    let picks = rules::Picks {
+        rules: picks.rules,
+        add: picks
+            .add
+            .into_iter()
+            .filter_map(|i| tree.entry(i))
+            .collect(),
+        remove: picks
+            .remove
+            .into_iter()
+            .filter_map(|i| tree.entry(i))
+            .collect(),
+    };
+    let chosen = rules::picked(&found, &picks);
+    let (mut safe, mut caution) = (0, 0);
+    for s in &chosen {
+        match s.risk {
+            rules::Risk::Safe => safe += s.size,
+            _ => caution += s.size,
+        }
+    }
+    let mut drives: Vec<DriveFree> = Vec::new();
+    {
+        for s in &chosen {
+            let Some((root, free)) = recycle::drive_free(&tree.os_path(s.entry)) else {
+                continue;
+            };
+            if !drives.iter().any(|d| d.root.eq_ignore_ascii_case(&root)) {
+                drives.push(DriveFree { root, free });
+            }
+            // A Scan is of one drive, so the first item settles it (a few, when listing).
+            if limit == 0 || (drives.len() == 1 && chosen.len() > 8) {
+                break;
+            }
+        }
+    }
+    Ok(Review {
+        count: chosen.len(),
+        safe,
+        caution,
+        items: chosen
+            .iter()
+            .take(limit)
+            .map(|s| ReviewItem {
+                row: view::row(&tree, s.entry),
+                path: tree.path(s.entry),
+                risk: risk_name(s.risk),
+                rule: s.rule.clone(),
+                warnings: s.warnings.clone(),
+            })
+            .collect(),
+        drives,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeletedItem {
+    path: String,
+    name: String,
+    /// "moved", "skipped" or "failed".
+    outcome: &'static str,
+    reason: String,
+    size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveAfter {
+    root: String,
+    free_before: u64,
+    free_after: u64,
+    bin_bytes: u64,
+    bin_items: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Deleted {
+    items: Vec<DeletedItem>,
+    moved: u64,
+    moved_count: usize,
+    drives: Vec<DriveAfter>,
+    cancelled: bool,
+    /// The new ids of `keep`, or null for those deleted.
+    keep: Vec<Option<u32>>,
+}
+
+#[derive(Clone, Serialize)]
+struct DeleteProgress {
+    done: usize,
+    total: usize,
+}
+
+/// Moves exactly the items these ticks pick to the Recycle Bin (docs/adr/0009), then
+/// updates the Scan without them. `keep` are ids the page holds on to (the folder in
+/// view, the selection): their new ids come back.
+#[tauri::command]
+async fn delete_picked(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    picks: PicksArg,
+    keep: Vec<u32>,
+) -> Result<Deleted, String> {
+    let tree = current_tree(&state)?;
+    let found = suggestions_for(&state, &tree);
+    let picks = rules::Picks {
+        rules: picks.rules,
+        add: picks
+            .add
+            .into_iter()
+            .filter_map(|i| tree.entry(i))
+            .collect(),
+        remove: picks
+            .remove
+            .into_iter()
+            .filter_map(|i| tree.entry(i))
+            .collect(),
+    };
+    let ids: Vec<EntryId> = rules::picked(&found, &picks)
+        .iter()
+        .map(|s| s.entry)
+        .collect();
+    let cancel = Arc::new(AtomicBool::new(false));
+    *lock(&state.delete_cancel) = Some(cancel.clone());
+    let protected = rules_of(&state).protected.clone();
+    let t = tree.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let mut last = std::time::Instant::now();
+        recycle::move_to_recycle_bin(
+            &t,
+            &ids,
+            &protected,
+            &recycle::WindowsBins,
+            &cancel,
+            &mut |done, total| {
+                if done == total || last.elapsed().as_millis() >= 100 {
+                    last = std::time::Instant::now();
+                    let _ = app.emit("delete-progress", DeleteProgress { done, total });
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    *lock(&state.delete_cancel) = None;
+
+    let moved: Vec<EntryId> = report
+        .results
+        .iter()
+        .filter(|(_, o)| matches!(o, recycle::Outcome::Moved { .. }))
+        .map(|(id, _)| *id)
+        .collect();
+    let (after, remap) = tree.without(&moved);
+    let keep = keep
+        .into_iter()
+        .map(|i| tree.entry(i).and_then(|e| remap.get(e)).map(EntryId::index))
+        .collect();
+    {
+        let mut current = lock(&state.tree);
+        // Only if no new Scan replaced it meanwhile.
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &tree)) {
+            *current = Some(Arc::new(after));
+        }
+    }
+    Ok(Deleted {
+        items: report
+            .results
+            .iter()
+            .map(|(id, o)| {
+                let (outcome, reason, size) = match o {
+                    recycle::Outcome::Moved { size } => ("moved", String::new(), *size),
+                    recycle::Outcome::Skipped(why) => {
+                        ("skipped", why.clone(), tree.size(*id, SizeKind::OnDisk))
+                    }
+                    recycle::Outcome::Failed(why) => {
+                        ("failed", why.clone(), tree.size(*id, SizeKind::OnDisk))
+                    }
+                };
+                DeletedItem {
+                    path: tree.path(*id),
+                    name: tree.name(*id).to_owned(),
+                    outcome,
+                    reason,
+                    size,
+                }
+            })
+            .collect(),
+        moved: report.moved,
+        moved_count: moved.len(),
+        drives: report
+            .drives
+            .into_iter()
+            .map(|d| DriveAfter {
+                root: d.root,
+                free_before: d.free_before,
+                free_after: d.free_after,
+                bin_bytes: d.bin_bytes,
+                bin_items: d.bin_items,
+            })
+            .collect(),
+        cancelled: report.cancelled,
+        keep,
+    })
+}
+
+#[tauri::command]
+fn cancel_delete(state: State<'_, AppState>) {
+    if let Some(c) = lock(&state.delete_cancel).as_ref() {
+        c.store(true, Ordering::Relaxed);
+    }
+}
+
+/// At most this many duplicate groups are sent to the page.
+const DUPES_SHOWN: usize = 500;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DupFile {
+    row: view::Row,
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DupGroupView {
+    /// Its place in the full list, for `confirm_duplicates`.
+    index: usize,
+    size: u64,
+    wasted: u64,
+    exact: bool,
+    files: Vec<DupFile>,
+}
+
+/// The duplicates found in the Scan, biggest savings first.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Duplicates {
+    groups: Vec<DupGroupView>,
+    /// All groups, listed or not.
+    count: usize,
+    wasted: u64,
+    /// Some groups are only probable (fingerprint, not every byte, compared).
+    probable: bool,
+    cancelled: bool,
+}
+
+fn duplicates_view(tree: &Tree, groups: &[dupes::DupGroup], cancelled: bool) -> Duplicates {
+    Duplicates {
+        count: groups.len(),
+        wasted: groups.iter().map(dupes::DupGroup::wasted).sum(),
+        probable: groups.iter().any(|g| !g.exact),
+        cancelled,
+        groups: groups
+            .iter()
+            .enumerate()
+            .take(DUPES_SHOWN)
+            .map(|(index, g)| DupGroupView {
+                index,
+                size: g.size,
+                wasted: g.wasted(),
+                exact: g.exact,
+                files: g
+                    .files
+                    .iter()
+                    .map(|&e| DupFile {
+                        row: view::row(tree, e),
+                        path: tree.path(e),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct DupesProgress {
+    done: usize,
+    total: usize,
+}
+
+/// Finds duplicate files of at least `min_size` bytes in the Scan (reads only a few
+/// parts of each; see the dupes crate).
+#[tauri::command]
+async fn find_duplicates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    min_size: u64,
+) -> Result<Duplicates, String> {
+    let tree = current_tree(&state)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(previous) = lock(&state.dupes_cancel).replace(cancel.clone()) {
+        previous.store(true, Ordering::Relaxed);
+    }
+    let t = tree.clone();
+    let c = cancel.clone();
+    let groups = tauri::async_runtime::spawn_blocking(move || {
+        let mut last = Instant::now();
+        dupes::find(
+            &t,
+            &dupes::Options {
+                min_size: min_size.max(1),
+                cancel: &c,
+            },
+            &mut |done, total| {
+                if done == total || last.elapsed().as_millis() >= 100 {
+                    last = Instant::now();
+                    let _ = app.emit("dupes-progress", DupesProgress { done, total });
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let cancelled = cancel.load(Ordering::Relaxed);
+    let view = duplicates_view(&tree, &groups, cancelled);
+    *lock(&state.dupes) = Some((Arc::downgrade(&tree), groups));
+    Ok(view)
+}
+
+/// The duplicates last found in this Scan, if any (the tab shows them again).
+#[tauri::command]
+fn duplicates(state: State<'_, AppState>) -> Result<Option<Duplicates>, String> {
+    let tree = current_tree(&state)?;
+    let slot = lock(&state.dupes);
+    Ok(slot
+        .as_ref()
+        .filter(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(&tree)))
+        .map(|(_, groups)| duplicates_view(&tree, groups, false)))
+}
+
+#[tauri::command]
+fn cancel_duplicates(state: State<'_, AppState>) {
+    if let Some(c) = lock(&state.dupes_cancel).as_ref() {
+        c.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Compares every byte of one group (by its `index`): it becomes exact, splits, or
+/// goes. Returns the whole list again.
+#[tauri::command]
+async fn confirm_duplicates(
+    state: State<'_, AppState>,
+    index: usize,
+) -> Result<Duplicates, String> {
+    let tree = current_tree(&state)?;
+    let group = {
+        let slot = lock(&state.dupes);
+        let Some((_, groups)) = slot
+            .as_ref()
+            .filter(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(&tree)))
+        else {
+            return Err("The scan changed since; find duplicates again".into());
+        };
+        groups
+            .get(index)
+            .cloned()
+            .ok_or("That group is no longer there")?
+    };
+    let t = tree.clone();
+    let sure = tauri::async_runtime::spawn_blocking(move || dupes::confirm(&t, &group))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut slot = lock(&state.dupes);
+    let Some((_, groups)) = slot
+        .as_mut()
+        .filter(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(&tree)))
+    else {
+        return Err("The scan changed since; find duplicates again".into());
+    };
+    if index < groups.len() {
+        groups.splice(index..=index, sure);
+        dupes::sort_groups(groups);
+    }
+    Ok(duplicates_view(&tree, groups, false))
+}
+
+/// One item for a tooltip: its row and full path.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Described {
+    row: view::Row,
+    path: String,
+}
+
+#[tauri::command]
+fn describe(state: State<'_, AppState>, id: u32) -> Result<Described, String> {
+    let tree = current_tree(&state)?;
+    let entry = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    Ok(Described {
+        row: view::row(&tree, entry),
+        path: tree.path(entry),
+    })
+}
+
+/// The ids from the root down to `id`, both included.
+#[tauri::command]
+fn ancestors(state: State<'_, AppState>, id: u32) -> Result<Vec<u32>, String> {
+    let tree = current_tree(&state)?;
+    let mut cur = tree.entry(id);
+    let mut out = Vec::new();
+    while let Some(c) = cur {
+        out.push(c.index());
+        cur = tree.parent(c);
+    }
+    out.reverse();
+    Ok(out)
+}
+
+#[tauri::command]
+fn children(
+    state: State<'_, AppState>,
+    id: u32,
+    by: String,
+    limit: usize,
+) -> Result<view::Listing, String> {
+    let tree = current_tree(&state)?;
+    let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    let by = if by == "logical" {
+        SizeKind::Logical
+    } else {
+        SizeKind::OnDisk
+    };
+    Ok(view::list(&tree, folder, by, limit.clamp(1, 5000)))
+}
+
+/// The folder holding the item at `path`, to show it in the list.
+#[tauri::command]
+fn locate(state: State<'_, AppState>, path: String) -> Result<Option<u32>, String> {
+    let tree = current_tree(&state)?;
+    Ok(view::find(&tree, &path).map(|id| tree.parent(id).unwrap_or(id).index()))
+}
+
+#[tauri::command]
+fn reveal(app: AppHandle, state: State<'_, AppState>, id: u32) -> Result<(), String> {
+    let tree = current_tree(&state)?;
+    let entry = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    app.opener()
+        .reveal_item_in_dir(tree.os_path(entry))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            drives,
+            scan,
+            cancel_scan,
+            locate,
+            treemap,
+            describe,
+            ancestors,
+            types,
+            files_of_type,
+            cleanup,
+            review,
+            delete_picked,
+            recent_scans,
+            open_saved,
+            data_folder,
+            set_data_folder,
+            cancel_delete,
+            find_duplicates,
+            duplicates,
+            cancel_duplicates,
+            confirm_duplicates,
+            children,
+            reveal
+        ])
+        .run(tauri::generate_context!());
+    if let Err(e) = app {
+        eprintln!("ShiftTree could not start: {e}");
+        std::process::exit(1);
+    }
+}

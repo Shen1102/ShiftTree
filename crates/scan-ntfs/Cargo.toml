@@ -1,0 +1,23 @@
+[package]
+name = "scan-ntfs"
+description = "Fast Scan: reads the NTFS $MFT directly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shifttree-core.workspace = true
+ntfs-ng = "=0.1.2"
+thiserror = "2"
+scan-walk.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[dev-dependencies]
+ntfs-ng = { version = "=0.1.2", features = ["testing"] }
+tempfile = "3"

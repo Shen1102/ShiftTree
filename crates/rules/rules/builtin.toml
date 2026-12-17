@@ -1,0 +1,364 @@
+# ShiftTree's built-in Cleanup Rules. The format is described in docs/cleanup-rules.md.
+# Locations use variables (%TEMP%, %LOCALAPPDATA%, %APPDATA%, %USERPROFILE%,
+# %PROGRAMDATA%, %WINDIR%, %SYSTEMDRIVE%) so they follow wherever Windows keeps these
+# folders; **\ means on any drive. Every rule has an example in tests/junk.rs.
+
+# --- Windows, your account -------------------------------------------------------
+
+[[rule]]
+id    = "user-temp"
+name  = "Temporary files"
+risk  = "safe"
+why   = "Programs' temporary files. Anything still in use is skipped."
+match = "*"
+under = ["%TEMP%"]
+
+[[rule]]
+id    = "crash-dumps"
+name  = "Program crash dumps"
+risk  = "safe"
+why   = "Memory snapshots saved when a program crashed, kept for its developers."
+match = "*"
+under = ["%LOCALAPPDATA%\\CrashDumps"]
+
+[[rule]]
+id    = "error-reports"
+name  = "Windows error reports"
+risk  = "safe"
+why   = "Problem reports Windows has sent or queued to send."
+match = "*"
+under = [
+  "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive",
+  "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue",
+  "%PROGRAMDATA%\\Microsoft\\Windows\\WER\\ReportArchive",
+  "%PROGRAMDATA%\\Microsoft\\Windows\\WER\\ReportQueue",
+]
+
+[[rule]]
+id    = "directx-shader-cache"
+name  = "DirectX shader cache"
+risk  = "safe"
+why   = "Compiled graphics shaders; games and apps compile them again when needed."
+kind  = "folder"
+match = "D3DSCache"
+under = ["%LOCALAPPDATA%"]
+
+[[rule]]
+id    = "nvidia-shader-cache"
+name  = "NVIDIA shader caches"
+risk  = "safe"
+why   = "Compiled graphics shaders; the driver compiles them again when needed."
+kind  = "folder"
+match = "*Cache"
+under = ["%LOCALAPPDATA%\\NVIDIA", "%LOCALAPPDATA%\\NVIDIA Corporation"]
+
+[[rule]]
+id    = "amd-shader-cache"
+name  = "AMD shader caches"
+risk  = "safe"
+why   = "Compiled graphics shaders; the driver compiles them again when needed."
+kind  = "folder"
+match = "*Cache"
+under = ["%LOCALAPPDATA%\\AMD"]
+
+[[rule]]
+id    = "inet-cache"
+name  = "Internet Explorer and old Edge cache"
+risk  = "safe"
+why   = "Web pages and files cached by Internet Explorer and apps built on it."
+kind  = "folder"
+match = "INetCache"
+under = ["%LOCALAPPDATA%\\Microsoft\\Windows"]
+
+[[rule]]
+id    = "thumbnail-cache"
+name  = "Thumbnail cache"
+risk  = "safe"
+why   = "Picture previews File Explorer makes again when it shows a folder. Files in use are skipped."
+kind  = "file"
+match = "thumbcache_*.db"
+under = ["%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer"]
+
+# --- Browsers (every profile) -----------------------------------------------------
+
+[[rule]]
+id    = "chromium-cache"
+name  = "Chrome, Edge and Brave caches"
+risk  = "safe"
+why   = "Web pages, scripts and graphics the browser downloads again. Close the browser first."
+kind  = "folder"
+match = "*Cache"
+under = [
+  "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\*",
+  "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\*",
+  "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\*",
+]
+
+[[rule]]
+id    = "firefox-cache"
+name  = "Firefox cache"
+risk  = "safe"
+why   = "Web pages and files Firefox downloads again. Close Firefox first."
+kind  = "folder"
+match = "cache2"
+under = ["%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles\\*"]
+
+# --- Developer tools ---------------------------------------------------------------
+
+[[rule]]
+id      = "node-modules"
+name    = "npm packages"
+risk    = "safe"
+why     = "Installed packages of a JavaScript project; npm, pnpm or yarn install them again."
+kind    = "folder"
+match   = "node_modules"
+markers = ["../package.json"]
+
+[[rule]]
+id      = "rust-target"
+name    = "Rust build output"
+risk    = "safe"
+why     = "Built by cargo; the next build makes it again."
+kind    = "folder"
+match   = "target"
+markers = ["../Cargo.toml"]
+
+[[rule]]
+id      = "cachedir-tag"
+name    = "Marked caches"
+risk    = "safe"
+why     = "The program that made this folder marked it as a cache (CACHEDIR.TAG)."
+kind    = "folder"
+match   = "*"
+markers = ["CACHEDIR.TAG"]
+
+[[rule]]
+id    = "npm-cache"
+name  = "npm download cache"
+risk  = "safe"
+why   = "Packages npm downloaded; it downloads them again when needed."
+kind  = "folder"
+match = "npm-cache"
+under = ["%LOCALAPPDATA%"]
+
+[[rule]]
+id    = "yarn-cache"
+name  = "Yarn download cache"
+risk  = "safe"
+why   = "Packages Yarn downloaded; it downloads them again when needed."
+kind  = "folder"
+match = "Cache"
+under = ["%LOCALAPPDATA%\\Yarn"]
+
+[[rule]]
+id    = "pip-cache"
+name  = "pip download cache"
+risk  = "safe"
+why   = "Python packages pip downloaded; it downloads them again when needed."
+kind  = "folder"
+match = "Cache"
+under = ["%LOCALAPPDATA%\\pip"]
+
+[[rule]]
+id    = "go-build-cache"
+name  = "Go build cache"
+risk  = "safe"
+why   = "Compiled Go packages; go builds them again when needed."
+kind  = "folder"
+match = "go-build"
+under = ["%LOCALAPPDATA%"]
+
+[[rule]]
+id    = "vscode-cache"
+name  = "VS Code caches"
+risk  = "safe"
+why   = "Caches VS Code fills again. Close VS Code first."
+kind  = "folder"
+match = "*Cache*"
+under = ["%APPDATA%\\Code"]
+
+[[rule]]
+id    = "cargo-download-cache"
+name  = "Cargo download cache"
+risk  = "safe"
+why   = "Crates cargo downloaded; it downloads them again when a project needs them."
+kind  = "folder"
+match = "cache"
+under = ["**\\.cargo\\registry"]
+
+[[rule]]
+id    = "nuget-packages"
+name  = "NuGet packages"
+risk  = "caution"
+why   = "Projects download them again on their next build or restore, which needs the internet and takes time."
+kind  = "folder"
+match = "packages"
+under = ["%USERPROFILE%\\.nuget"]
+
+[[rule]]
+id    = "gradle-caches"
+name  = "Gradle caches"
+risk  = "caution"
+why   = "Projects download them again on their next build, which needs the internet and takes time."
+kind  = "folder"
+match = "caches"
+under = ["%USERPROFILE%\\.gradle"]
+
+[[rule]]
+id    = "maven-repository"
+name  = "Maven repository"
+risk  = "caution"
+why   = "Projects download them again on their next build, which needs the internet and takes time."
+kind  = "folder"
+match = "repository"
+under = ["%USERPROFILE%\\.m2"]
+
+[[rule]]
+id      = "pnpm-store"
+name    = "pnpm package store"
+risk    = "caution"
+why     = "Projects' node_modules folders share these files; pnpm removes the ones no project uses."
+kind    = "folder"
+match   = "store"
+under   = ["%LOCALAPPDATA%\\pnpm"]
+command = "pnpm store prune"
+
+# --- Apps --------------------------------------------------------------------------
+
+[[rule]]
+id    = "chat-app-cache"
+name  = "Discord, Slack and Teams caches"
+risk  = "safe"
+why   = "Images and files the app downloads again. Close the app first."
+kind  = "folder"
+match = "*Cache"
+under = ["%APPDATA%\\discord", "%APPDATA%\\Slack", "%APPDATA%\\Microsoft\\Teams"]
+
+[[rule]]
+id    = "steam-shader-cache"
+name  = "Steam shader caches"
+risk  = "safe"
+why   = "Compiled graphics shaders for Steam games; made again when a game needs them."
+kind  = "folder"
+match = "shadercache"
+under = ["**\\steamapps"]
+
+# --- Windows itself: Windows' own tools do the cleaning ---------------------------
+
+[[rule]]
+id      = "windows-temp"
+name    = "Windows temporary files"
+risk    = "caution"
+why     = "Temporary files of Windows and its services. Use Disk Cleanup: Temporary files."
+kind    = "folder"
+match   = "Temp"
+under   = ["%WINDIR%"]
+command = "cleanmgr"
+
+[[rule]]
+id      = "windows-update-downloads"
+name    = "Windows Update downloads"
+risk    = "caution"
+why     = "Installers Windows Update downloaded. Use Disk Cleanup: Clean up system files, then Windows Update Cleanup."
+kind    = "folder"
+match   = "Download"
+under   = ["%WINDIR%\\SoftwareDistribution"]
+command = "cleanmgr"
+
+[[rule]]
+id      = "delivery-optimization"
+name    = "Delivery Optimization cache"
+risk    = "caution"
+why     = "Updates kept to share with other PCs. Use Disk Cleanup: Delivery Optimization Files."
+kind    = "folder"
+match   = "Cache"
+under   = ["%WINDIR%\\ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization"]
+command = "cleanmgr"
+
+[[rule]]
+id      = "memory-dump"
+name    = "Windows memory dump"
+risk    = "caution"
+why     = "Saved when Windows crashed, for diagnosing it. Use Disk Cleanup: System error memory dump files."
+kind    = "file"
+match   = "MEMORY.DMP"
+under   = ["%WINDIR%"]
+command = "cleanmgr"
+
+[[rule]]
+id      = "minidumps"
+name    = "Windows crash minidumps"
+risk    = "caution"
+why     = "Small reports saved when Windows crashed. Use Disk Cleanup: System error minidump files."
+kind    = "folder"
+match   = "Minidump"
+under   = ["%WINDIR%"]
+command = "cleanmgr"
+
+[[rule]]
+id      = "live-kernel-reports"
+name    = "Live kernel reports"
+risk    = "caution"
+why     = "Reports saved when part of Windows stopped responding. Use Disk Cleanup: System error memory dump files."
+kind    = "folder"
+match   = "LiveKernelReports"
+under   = ["%WINDIR%"]
+command = "cleanmgr"
+
+[[rule]]
+id      = "windows-old"
+name    = "Previous Windows installation"
+risk    = "caution"
+why     = "Kept after a Windows upgrade so you can go back; Windows removes it after about ten days. Use Disk Cleanup: Previous Windows installation(s)."
+kind    = "folder"
+match   = "Windows.old"
+under   = ["%SYSTEMDRIVE%"]
+command = "cleanmgr"
+
+[[rule]]
+id      = "recycle-bin"
+name    = "Recycle Bin"
+risk    = "caution"
+why     = "Files you deleted, kept so you can restore them. Check them, then empty the Recycle Bin."
+kind    = "folder"
+match   = "$Recycle.Bin"
+command = "Empty Recycle Bin"
+
+# --- Shown only to explain the space --------------------------------------------
+
+[[rule]]
+id      = "winsxs"
+name    = "Windows component store"
+risk    = "dont-touch"
+why     = "Windows' own components, mostly shared with Windows itself, so it looks bigger than it is. Windows can remove superseded versions."
+kind    = "folder"
+match   = "WinSxS"
+under   = ["%WINDIR%"]
+command = "DISM /Online /Cleanup-Image /StartComponentCleanup"
+
+[[rule]]
+id    = "installer-cache"
+name  = "Windows Installer cache"
+risk  = "dont-touch"
+why   = "Copies of installed programs' installers. Deleting them breaks uninstalling, repairing and updating those programs."
+kind  = "folder"
+match = "Installer"
+under = ["%WINDIR%"]
+
+[[rule]]
+id      = "hibernation-file"
+name    = "Hibernation file"
+risk    = "dont-touch"
+why     = "Holds memory while the PC hibernates; as big as part of your RAM. Turning hibernation off removes it (and Fast Startup)."
+kind    = "file"
+match   = "hiberfil.sys"
+under   = ["%SYSTEMDRIVE%"]
+command = "powercfg /hibernate off"
+
+[[rule]]
+id    = "page-file"
+name  = "Page file"
+risk  = "dont-touch"
+why   = "Windows' extra memory on disk. Windows manages its size; change it in System, Advanced system settings, Performance."
+kind  = "file"
+match = "pagefile.sys"

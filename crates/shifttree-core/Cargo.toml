@@ -1,0 +1,17 @@
+[package]
+name = "shifttree-core"
+description = "Tree model, Snapshots and Comparisons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror = "2"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

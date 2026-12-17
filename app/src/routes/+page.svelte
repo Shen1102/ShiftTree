@@ -1,0 +1,1200 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
+  import { open } from "@tauri-apps/plugin-dialog";
+  import TreeRows from "$lib/TreeRows.svelte";
+  import Treemap from "$lib/Treemap.svelte";
+  import TypesPanel from "$lib/TypesPanel.svelte";
+  import FilteredRows from "$lib/FilteredRows.svelte";
+  import CleanupPanel from "$lib/CleanupPanel.svelte";
+  import ReviewDialog from "$lib/ReviewDialog.svelte";
+  import SavedScans from "$lib/SavedScans.svelte";
+  import ChangesNotice from "$lib/ChangesNotice.svelte";
+  import DuplicatesPanel from "$lib/DuplicatesPanel.svelte";
+  import type { Picks } from "$lib/picks";
+  import { GROUPS } from "$lib/treemap";
+  import { tick } from "svelte";
+  import * as api from "$lib/api";
+  import { formatBytes, formatCount, formatDuration, sizeOf, type Drive, type Listing, type PreviewRow, type Row, type ScanSummary, type SizeMode, type Described, type TypeFilter, type CleanupGroup, type Deleted, type Changes, type SavedScan, formatAgo } from "$lib/api";
+
+  type Phase = "start" | "scanning" | "results";
+
+  let phase = $state<Phase>("start");
+  let drives = $state<Drive[]>([]);
+  let scanning = $state("");
+  let progress = $state({ entries: 0, elapsedMs: 0, total: 0 });
+  let preview = $state<PreviewRow[]>([]);
+  const previewMax = $derived(Math.max(1, ...preview.map((r) => sizeOf(r, mode))));
+  const rowLabel = (r: PreviewRow) =>
+    r.kind === "loose" ? `Files in ${scanning.replace(/\\$/, "")}` : r.kind === "other" ? "Other folders" : r.name;
+  let summary = $state<ScanSummary | null>(null);
+  let error = $state("");
+  let mode = $state<SizeMode>("onDisk");
+  let current = $state<Listing | null>(null);
+  let showSkipped = $state(false);
+  let selected = $state<number | null>(null);
+  // The treemap pane: shown or not, and its share of the height (remembered).
+  let showMap = $state(localStorage.getItem("treemap.show") !== "0");
+  let mapShare = $state(Math.min(0.8, Math.max(0.15, Number(localStorage.getItem("treemap.share")) || 0.45)));
+  let split: HTMLDivElement | undefined = $state();
+  $effect(() => localStorage.setItem("treemap.show", showMap ? "1" : "0"));
+  $effect(() => localStorage.setItem("treemap.share", String(mapShare)));
+
+  // The Types panel: shown or not, and its width (remembered).
+  let showTypes = $state(localStorage.getItem("types.show") !== "0");
+  let typesWidth = $state(Math.min(520, Math.max(220, Number(localStorage.getItem("types.width")) || 300)));
+  let top: HTMLDivElement | undefined = $state();
+  $effect(() => localStorage.setItem("types.show", showTypes ? "1" : "0"));
+  $effect(() => localStorage.setItem("types.width", String(typesWidth)));
+
+  // The side panel's tab (remembered).
+  type SideTab = "types" | "cleanup" | "dupes";
+  const savedTab = localStorage.getItem("side.tab");
+  let sideTab = $state<SideTab>(savedTab === "cleanup" || savedTab === "dupes" ? savedTab : "types");
+  $effect(() => localStorage.setItem("side.tab", sideTab));
+
+  // A Cleanup Rule picked in the Cleanup tab shows only its items, in the whole scan.
+  let ruleFilter = $state<CleanupGroup | null>(null);
+  function pickRule(g: CleanupGroup | null) {
+    ruleFilter = g;
+    if (g) filter = null;
+  }
+
+  // A file type picked in the Types panel filters the treemap and the list.
+  let filter = $state<TypeFilter | null>(null);
+  $effect(() => {
+    if (filter) ruleFilter = null;
+  });
+  let filtered = $state<Described[] | null>(null);
+  let filterRequest = 0;
+
+  /** What changed since the last saved scan of the same place (after a rescan). */
+  let changes = $state<Changes | null>(null);
+  /** Why the scan just made wasn't saved, if it wasn't. */
+  let saveNote = $state("");
+
+  /** What the Review screen is showing, if it is open. */
+  let reviewing = $state<{ picks: Picks; keep: number[] } | null>(null);
+  function openReview(picks: Picks) {
+    if (!current) return;
+    reviewing = { picks, keep: [current.folder.id, selected ?? current.folder.id] };
+  }
+  /** Items went to the Recycle Bin: the scan was updated without them, with new ids. */
+  async function afterDelete(d: Deleted) {
+    if (!summary) return;
+    const [folder, sel] = d.keep;
+    ruleFilter = null;
+    expanded.clear();
+    try {
+      const root = await api.describe(summary.rootId);
+      const free = d.drives.find((x) => summary?.path.toUpperCase().startsWith(x.root.toUpperCase()));
+      summary = {
+        ...summary,
+        onDisk: root.row.onDisk,
+        logical: root.row.logical,
+        files: root.row.files,
+        driveFree: summary.driveFree != null && free ? free.freeAfter : summary.driveFree,
+      };
+      current = await api.children(folder ?? summary.rootId, mode);
+      selected = sel != null && sel !== folder ? sel : null;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  $effect(() => {
+    const [f, folder, by] = [filter, current?.folder.id, mode];
+    if (!f || folder == null) {
+      filtered = null;
+      return;
+    }
+    const mine = ++filterRequest;
+    api
+      .filesOfType(folder, by, { ...f })
+      .then((files) => {
+        if (mine === filterRequest) filtered = files;
+      })
+      .catch((e) => (error = String(e)));
+  });
+  const filterLabel = (f: TypeFilter) =>
+    f.ext == null ? `${GROUPS[f.group].name.toLowerCase()} files` : f.ext === "" ? "files without an extension" : `.${f.ext} files`;
+
+  function dragTypes(e: PointerEvent) {
+    if (!top) return;
+    const target = e.currentTarget as HTMLElement;
+    target.setPointerCapture(e.pointerId);
+    const box = top.getBoundingClientRect();
+    const move = (m: PointerEvent) => {
+      typesWidth = Math.min(520, Math.max(220, box.right - m.clientX));
+    };
+    const up = () => {
+      target.removeEventListener("pointermove", move);
+      target.removeEventListener("pointerup", up);
+    };
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", up);
+  }
+
+  function dragDivider(e: PointerEvent) {
+    if (!split) return;
+    const target = e.currentTarget as HTMLElement;
+    target.setPointerCapture(e.pointerId);
+    const box = split.getBoundingClientRect();
+    const move = (m: PointerEvent) => {
+      mapShare = Math.min(0.8, Math.max(0.15, (box.bottom - m.clientY) / box.height));
+    };
+    const up = () => {
+      target.removeEventListener("pointermove", move);
+      target.removeEventListener("pointerup", up);
+    };
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", up);
+  }
+
+  /** Selects an item anywhere in the scan: zooms out to the top first if it is not
+   * under the current folder (unless a filter's flat list is shown). */
+  async function selectAnywhere(id: number) {
+    selected = id;
+    if (!current || !summary) return;
+    if (!filter && !ruleFilter) {
+      try {
+        const chain = await api.ancestors(id);
+        if (!chain.includes(current.folder.id)) {
+          await zoomTo(summary.rootId);
+          return;
+        }
+      } catch (e) {
+        error = String(e);
+        return;
+      }
+    }
+    await showSelected();
+  }
+
+  /** Selects an item and shows its row in the list, opening the folders above it. */
+  async function selectEntry(id: number) {
+    selected = id;
+    await showSelected();
+  }
+
+  /** Opens the folders between the current folder and the selected item, and scrolls to its row. */
+  async function showSelected() {
+    const id = selected;
+    if (!current || id == null) return;
+    if (filter || ruleFilter) {
+      // The filtered list is flat: just bring the row into view if it is listed.
+      await tick();
+      document.querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    try {
+      const chain = await api.ancestors(id);
+      const from = chain.indexOf(current.folder.id);
+      if (from < 0) return;
+      for (const folder of chain.slice(from + 1, -1)) {
+        if (!expanded.has(folder)) expanded.set(folder, await api.children(folder, mode));
+      }
+      await tick();
+      document.querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
+    } catch (e) {
+      error = String(e);
+    }
+  }
+  const expanded = new SvelteMap<number, Listing>();
+  const loading = new SvelteSet<number>();
+
+  onMount(() => {
+    api.drives().then((d) => (drives = d)).catch((e) => (error = String(e)));
+    const off = api.onProgress((p) => (progress = p));
+    const offPreview = api.onPreview((rows) => (preview = rows));
+    const offSaved = api.onSaved((s) => (saveNote = s.ok ? "" : s.message));
+    const offChanges = api.onChanges((c) => (changes = c));
+    return () => {
+      void offSaved.then((f) => f());
+      void offChanges.then((f) => f());
+      void off.then((f) => f());
+      void offPreview.then((f) => f());
+    };
+  });
+
+  async function startScan(path: string) {
+    error = "";
+    scanning = path;
+    progress = { entries: 0, elapsedMs: 0, total: 0 };
+    preview = [];
+    selected = null;
+    filter = null;
+    ruleFilter = null;
+    changes = null;
+    saveNote = "";
+    phase = "scanning";
+    try {
+      summary = await api.scan(path);
+      expanded.clear();
+      showSkipped = false;
+      current = await api.children(summary.rootId, mode);
+      phase = "results";
+    } catch (e) {
+      error = String(e);
+      phase = summary ? "results" : "start";
+    }
+  }
+
+  /** Opens a saved scan at once, in place of a rescan. */
+  async function openSavedScan(s: SavedScan) {
+    error = "";
+    scanning = s.path;
+    progress = { entries: 0, elapsedMs: 0, total: 0 };
+    preview = [];
+    selected = null;
+    filter = null;
+    ruleFilter = null;
+    changes = null;
+    saveNote = "";
+    phase = "scanning";
+    try {
+      summary = await api.openSaved(s.path, s.takenAt);
+      expanded.clear();
+      showSkipped = false;
+      current = await api.children(summary.rootId, mode);
+      phase = "results";
+    } catch (e) {
+      error = String(e);
+      phase = summary ? "results" : "start";
+    }
+  }
+
+  async function chooseFolder() {
+    const picked = await open({ directory: true, title: "Choose a folder to scan" });
+    if (typeof picked === "string") startScan(picked);
+  }
+
+  async function toggle(row: Row) {
+    if (expanded.has(row.id)) {
+      expanded.delete(row.id);
+      return;
+    }
+    loading.add(row.id);
+    try {
+      expanded.set(row.id, await api.children(row.id, mode));
+    } catch (e) {
+      error = String(e);
+    } finally {
+      loading.delete(row.id);
+    }
+  }
+
+  async function zoomTo(id: number) {
+    try {
+      current = await api.children(id, mode);
+      expanded.clear();
+      await showSelected();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function setMode(m: SizeMode) {
+    if (m === mode || !current) return;
+    mode = m;
+    // Reload what is on screen so rows re-sort by the chosen size.
+    const ids = [...expanded.keys()];
+    const [top, ...rest] = await Promise.all([api.children(current.folder.id, m), ...ids.map((id) => api.children(id, m))]);
+    current = top;
+    ids.forEach((id, i) => expanded.set(id, rest[i]));
+  }
+
+  async function showSkippedFolder(path: string) {
+    try {
+      const id = await api.locate(path);
+      if (id != null) await zoomTo(id);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  /** Zooms out one level; at the top it goes to the start screen (the results stay). */
+  function goUp() {
+    if (!current) return;
+    const crumbs = current.crumbs;
+    if (crumbs.length > 1) zoomTo(crumbs[crumbs.length - 2].id);
+    else phase = "start";
+  }
+
+  // Backspace, Alt+Left and the mouse's back button zoom out (never leave the results).
+  function onWindowKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && (filter || ruleFilter) && phase === "results") {
+      filter = null;
+      ruleFilter = null;
+      return;
+    }
+    if (phase !== "results" || !current || current.crumbs.length < 2) return;
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    if (e.key === "Backspace" || (e.altKey && e.key === "ArrowLeft")) {
+      e.preventDefault();
+      goUp();
+    }
+  }
+  function onWindowMouse(e: MouseEvent) {
+    if (e.button !== 3 || phase !== "results" || !current || current.crumbs.length < 2) return;
+    e.preventDefault();
+    goUp();
+  }
+
+  const reveal = (row: Row) => api.reveal(row.id).catch((e) => (error = String(e)));
+  const used = (d: Drive) => d.total - d.free;
+  const usedPct = (d: Drive) => (d.total ? (used(d) / d.total) * 100 : 0);
+</script>
+
+<svelte:window onkeydown={onWindowKey} onmouseup={onWindowMouse} />
+
+<main>
+  {#if phase === "start"}
+    <section class="start">
+      <header>
+        <h1>ShiftTree</h1>
+        <p class="sub">See what is using space. Pick a drive or folder to scan.</p>
+      </header>
+
+      <div class="drives">
+        {#each drives as d (d.path)}
+          <button class="drive" onclick={() => startScan(d.path)}>
+            <span class="drive-head">
+              <span class="drive-name">{d.label || "Local Disk"} <span class="letter">({d.path.replace("\\", "")})</span></span>
+              <span class="kind">{d.kind}{d.fileSystem ? ` · ${d.fileSystem}` : ""}</span>
+            </span>
+            <span class="meter" class:full={usedPct(d) > 90}><span style:width={`${usedPct(d)}%`}></span></span>
+            <span class="drive-foot">{formatBytes(d.free)} free of {formatBytes(d.total)}</span>
+          </button>
+        {/each}
+      </div>
+
+      {#if summary && current}
+        <button class="secondary" onclick={() => (phase = "results")}>
+          <svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" /></svg>
+          Back to the results for {summary.path}
+        </button>
+      {/if}
+      <button class="secondary" onclick={chooseFolder}>
+        <svg viewBox="0 0 16 16"><path d="M1.5 4.5a1 1 0 0 1 1-1h3.6l1.4 1.5h6a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" /></svg>
+        Choose folder…
+      </button>
+      <SavedScans onopen={openSavedScan} />
+      <p class="hint">Whole NTFS drives get a Fast Scan, which asks for admin rights once per launch. Folders, other drives, or a declined request use the Walk Scan.</p>
+    </section>
+  {:else if phase === "scanning"}
+    <section class="scanning" aria-live="polite">
+      <div class="pulse"></div>
+      <h2>Scanning {scanning}</h2>
+      {#if progress.total > 0}
+        {@const pct = Math.min(100, (progress.entries / progress.total) * 100)}
+        <p class="count">{pct.toFixed(0)}% <span>of the file table read</span></p>
+        <div class="readbar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
+          <span style:width={`${pct}%`}></span>
+        </div>
+      {:else}
+        <p class="count">{formatCount(progress.entries)} <span>items found</span></p>
+      {/if}
+      <p class="sub">{formatDuration(progress.elapsedMs)}</p>
+      <button class="secondary" onclick={() => api.cancelScan()}>Cancel</button>
+      {#if preview.length > 0}
+        <ol class="preview" aria-label="Largest folders so far">
+          {#each preview as r (r.kind + r.name)}
+            <li class:done={r.done}>
+              <span class="pname" title={rowLabel(r)}>{rowLabel(r)}</span>
+              <span class="pbar"><span style:width={`${(sizeOf(r, mode) / previewMax) * 100}%`}></span></span>
+              <span class="psize">{formatBytes(sizeOf(r, mode))}</span>
+              <span class="pfiles">{formatCount(r.files)} files</span>
+              <span class="pstate" aria-label={r.done ? "finished" : "still counting"}>{r.done ? "✓" : ""}</span>
+            </li>
+          {/each}
+        </ol>
+      {/if}
+    </section>
+  {:else if summary && current}
+    {@const up = current.crumbs.length > 1 ? `Up to ${current.crumbs[current.crumbs.length - 2].name}` : "Scan something else"}
+    <header class="toolbar">
+      <button class="ghost" title={up} aria-label={up} onclick={goUp}>
+        <svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" /></svg>
+      </button>
+      <nav class="crumbs" aria-label="Location">
+        {#each current.crumbs as c, i (c.id)}
+          {#if i > 0}<span class="sep">›</span>{/if}
+          <button class="crumb" class:here={i === current.crumbs.length - 1} onclick={() => zoomTo(c.id)}>{c.name}</button>
+        {/each}
+      </nav>
+      {#if summary}
+        <span
+          class="badge"
+          class:fast={summary.mode === "fast"}
+          title={summary.mode === "fast"
+            ? "Read the drive's file table directly (admin)"
+            : summary.mode === "saved"
+              ? "Opened from a saved scan; Rescan to see it as it is now"
+              : "Listed every folder one by one"}
+        >{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? `Saved ${formatAgo(summary.savedAt ?? 0)}` : "Walk Scan"}</span>
+      {/if}
+      <div class="segmented" role="radiogroup" aria-label="Size shown">
+        <button role="radio" aria-checked={mode === "onDisk"} class:on={mode === "onDisk"} onclick={() => setMode("onDisk")}>Size on disk</button>
+        <button role="radio" aria-checked={mode === "logical"} class:on={mode === "logical"} onclick={() => setMode("logical")}>Logical size</button>
+      </div>
+      <button
+        class="ghost maptoggle"
+        class:on={showMap}
+        aria-pressed={showMap}
+        title={showMap ? "Hide the treemap" : "Show the treemap"}
+        onclick={() => (showMap = !showMap)}
+      >
+        <svg viewBox="0 0 16 16"><path d="M2 2.5h12v11H2zM8 2.5v11M8 8h6M2 9.5h6" /></svg>
+        Treemap
+      </button>
+      <button
+        class="ghost maptoggle"
+        class:on={showTypes}
+        aria-pressed={showTypes}
+        title={showTypes ? "Hide the side panel (file types, cleanup)" : "Show the side panel (file types, cleanup)"}
+        onclick={() => (showTypes = !showTypes)}
+      >
+        <svg viewBox="0 0 16 16"><path d="M2.5 3.5h3v3h-3zM2.5 9.5h3v3h-3zM7.5 5h6M7.5 11h6" /></svg>
+        Types
+      </button>
+      <button class="secondary" onclick={() => startScan(summary!.path)}>Rescan</button>
+    </header>
+
+    <section class="stats">
+      <div>
+        <span class="big">{formatBytes(sizeOf(current.folder, mode))}</span>
+        <span class="label">
+          in {current.path}{#if current.crumbs.length === 1 && summary.driveTotal != null && summary.driveFree != null}
+            · {formatBytes(summary.driveFree)} free of {formatBytes(summary.driveTotal)}{/if}
+        </span>
+      </div>
+      <div><span class="big">{formatCount(current.folder.files)}</span><span class="label">files</span></div>
+      <div><span class="big">{formatDuration(summary.elapsedMs)}</span><span class="label">{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? "to open the saved scan" : "Walk Scan"} of {formatCount(summary.entries)} items</span></div>
+    </section>
+
+    {#if summary.mode === "saved"}
+      <div class="notice">This is the saved scan from {formatAgo(summary.savedAt ?? 0)}; files may have changed since. Rescan to see them as they are now and what changed.</div>
+    {/if}
+    {#if changes}
+      <ChangesNotice {changes} base={summary.path} />
+    {/if}
+    {#if saveNote}
+      <div class="notice">{saveNote}</div>
+    {/if}
+    {#if summary.note}
+      <div class="notice">{summary.note}</div>
+    {/if}
+    {#if summary.damagedRecords > 0}
+      <div class="notice">{formatCount(summary.damagedRecords)} damaged records were skipped; the files they held aren't counted.</div>
+    {/if}
+
+    {#if summary.skippedTotal > 0}
+      <div class="notice">
+        <span>{formatCount(summary.skippedTotal)} {summary.skippedTotal === 1 ? "folder" : "folders"} couldn't be read and {summary.skippedTotal === 1 ? "isn't" : "aren't"} counted (marked ⚠).</span>
+        <button class="link" onclick={() => (showSkipped = !showSkipped)}>{showSkipped ? "Hide" : "Show"}</button>
+        {#if showSkipped}
+          <ul>
+            {#each summary.skipped as s (s.path)}
+              <li>
+                <button class="link" title="Show the folder that holds it" onclick={() => showSkippedFolder(s.path)}>{s.path}</button><span class="reason"
+                  >: {s.reason}</span
+                >
+              </li>
+            {/each}
+            {#if summary.skippedTotal > summary.skipped.length}<li>…and {summary.skippedTotal - summary.skipped.length} more</li>{/if}
+          </ul>
+        {/if}
+      </div>
+    {/if}
+
+    <div class="split" bind:this={split}>
+    <div class="top" bind:this={top} style:flex-basis={showMap ? `${(1 - mapShare) * 100}%` : "100%"}>
+    <div class="table" role="tree" aria-label="Folder contents">
+      {#if filter}
+        <div class="filterbar">
+          <span>Showing {filterLabel(filter)} in {current.path}{#if filtered && filtered.length >= 1000} · the largest 1,000{/if}</span>
+          <button class="link" onclick={() => (filter = null)}>Clear</button>
+        </div>
+      {:else if ruleFilter}
+        <div class="filterbar">
+          <span>Showing {ruleFilter.name} in the whole scan{#if ruleFilter.more > 0} · the largest {formatCount(ruleFilter.items.length)}{/if}</span>
+          <button class="link" onclick={() => (ruleFilter = null)}>Clear</button>
+        </div>
+      {/if}
+      <div class="row head">
+        <div class="name">Name</div>
+        <div class="size">{mode === "onDisk" ? "Size on disk" : "Logical size"}</div>
+        <div class="bar-head">% of {current.folder.name}</div>
+        <div class="files">Files</div>
+        <div></div>
+      </div>
+      <div class="body">
+        {#if ruleFilter && summary}
+          <FilteredRows
+            files={ruleFilter.items}
+            base={summary.path}
+            folderSize={sizeOf(current.folder, mode)}
+            {mode}
+            {selected}
+            select={(r) => (selected = r.id)}
+            {reveal}
+          />
+        {:else if filter}
+          {#if filtered && filtered.length === 0}
+            <p class="empty">No {filterLabel(filter)} here.</p>
+          {:else if filtered}
+            <FilteredRows
+              files={filtered}
+              base={current.path}
+              folderSize={sizeOf(current.folder, mode)}
+              {mode}
+              {selected}
+              select={(r) => (selected = r.id)}
+              {reveal}
+            />
+          {/if}
+        {:else if current.rows.length === 0}
+          <p class="empty">This folder is empty.</p>
+        {:else}
+          <TreeRows
+            listing={current}
+            depth={0}
+            {mode}
+            {expanded}
+            {loading}
+            {toggle}
+            zoom={(r) => zoomTo(r.id)}
+            {reveal}
+            {selected}
+            select={(r) => (selected = r.id)}
+          />
+        {/if}
+      </div>
+    </div>
+    {#if showTypes}
+      <div
+        class="vdivider"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize the side panel"
+        onpointerdown={dragTypes}
+      ></div>
+      {#snippet sideTabs()}
+        <div class="sidetabs" role="tablist">
+          <button role="tab" aria-selected={sideTab === "types"} class:on={sideTab === "types"} onclick={() => (sideTab = "types")}>Types</button>
+          <button role="tab" aria-selected={sideTab === "cleanup"} class:on={sideTab === "cleanup"} onclick={() => (sideTab = "cleanup")}>Cleanup</button>
+          <button role="tab" aria-selected={sideTab === "dupes"} class:on={sideTab === "dupes"} onclick={() => (sideTab = "dupes")}>Duplicates</button>
+        </div>
+      {/snippet}
+      <div class="typespane" style:width={`${typesWidth}px`}>
+        {#if sideTab === "types"}
+          <TypesPanel
+            folderId={current.folder.id}
+            folderSize={sizeOf(current.folder, mode)}
+            {mode}
+            version={summary}
+            {filter}
+            onfilter={(f) => (filter = f)}
+            tabs={sideTabs}
+          />
+        {:else if sideTab === "dupes"}
+          <DuplicatesPanel
+            version={summary}
+            onselect={selectAnywhere}
+            onreveal={(id) => api.reveal(id).catch((e) => (error = String(e)))}
+            tabs={sideTabs}
+          />
+        {:else}
+          <CleanupPanel
+            version={summary}
+            rule={ruleFilter?.rule ?? null}
+            onfilter={pickRule}
+            onselect={selectAnywhere}
+            onreview={openReview}
+            tabs={sideTabs}
+          />
+        {/if}
+      </div>
+    {/if}
+    </div>
+    {#if showMap}
+      <div
+        class="divider"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize the treemap"
+        onpointerdown={dragDivider}
+      ></div>
+      <div class="mappane" style:flex-basis={`${mapShare * 100}%`}>
+        <Treemap
+          rootId={current.folder.id}
+          rootSize={sizeOf(current.folder, mode)}
+          {mode}
+          version={summary}
+          {selected}
+          {filter}
+          rule={ruleFilter?.rule ?? null}
+          onselect={selectEntry}
+          onzoom={(id) => zoomTo(id)}
+        />
+      </div>
+    {/if}
+    </div>
+  {/if}
+
+  {#if reviewing}
+    <ReviewDialog
+      picks={reviewing.picks}
+      keep={reviewing.keep}
+      ondeleted={afterDelete}
+      onclose={() => (reviewing = null)}
+    />
+  {/if}
+
+  {#if error}
+    <div class="error" role="alert">
+      <span>{error}</span>
+      <button class="ghost" aria-label="Dismiss" onclick={() => (error = "")}>✕</button>
+    </div>
+  {/if}
+</main>
+
+<style>
+  main {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    padding: var(--space-4) var(--space-5);
+    gap: var(--space-3);
+  }
+
+  h1 {
+    margin: 0;
+    font: 600 var(--text-xl) / 1.2 var(--font-display);
+  }
+
+  h2 {
+    margin: 0;
+    font: 600 var(--text-lg) / 1.3 var(--font-display);
+    word-break: break-all;
+  }
+
+  .sub,
+  .hint {
+    margin: var(--space-1) 0 0;
+    color: var(--text-2);
+  }
+
+  .hint {
+    font-size: var(--text-sm);
+    color: var(--text-3);
+  }
+
+  .start {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-5);
+    max-width: 960px;
+    margin: var(--space-6) auto 0;
+    width: 100%;
+  }
+
+  .drives {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: var(--space-3);
+    width: 100%;
+  }
+
+  .drive {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: var(--space-4);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    text-align: left;
+    transition: border-color 120ms ease, transform 120ms ease;
+  }
+
+  .drive:hover {
+    border-color: var(--accent);
+  }
+
+  .drive:active {
+    transform: scale(0.99);
+  }
+
+  .drive-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--space-2);
+  }
+
+  .drive-name {
+    font-weight: 600;
+  }
+
+  .letter {
+    color: var(--text-2);
+    font-weight: 400;
+  }
+
+  .badge {
+    flex: none;
+    padding: 2px var(--space-2);
+    border-radius: 999px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-2);
+    background: var(--bar-track);
+    white-space: nowrap;
+  }
+
+  .badge.fast {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .kind {
+    font-size: var(--text-xs);
+    color: var(--text-3);
+    text-transform: capitalize;
+  }
+
+  .meter {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--bar-track);
+    overflow: hidden;
+  }
+
+  .meter span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+  }
+
+  .meter.full span {
+    background: var(--danger);
+  }
+
+  .drive-foot {
+    font-size: var(--text-sm);
+    color: var(--text-2);
+  }
+
+  .scanning {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    flex: 1;
+    text-align: center;
+  }
+
+  .count {
+    margin: var(--space-3) 0 0;
+    font: 600 40px / 1 var(--font-display);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .count span {
+    font-size: var(--text-md);
+    font-weight: 400;
+    color: var(--text-2);
+  }
+
+  .readbar {
+    width: min(420px, 80%);
+    height: 6px;
+    border-radius: 3px;
+    background: var(--bar-track);
+    overflow: hidden;
+  }
+
+  .readbar span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 120ms linear;
+  }
+
+  .preview {
+    width: min(720px, 100%);
+    max-height: 45vh;
+    overflow: auto;
+    margin: var(--space-4) 0 0;
+    padding: 0;
+    list-style: none;
+    text-align: left;
+    font-size: var(--text-sm);
+  }
+
+  .preview li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 160px 84px 110px 16px;
+    align-items: center;
+    gap: var(--space-2);
+    padding: 3px var(--space-2);
+    border-radius: var(--radius-sm);
+    color: var(--text-3);
+  }
+
+  .preview li.done {
+    color: var(--text);
+  }
+
+  .pname {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pbar {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--bar-track);
+    overflow: hidden;
+  }
+
+  .pbar span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    opacity: 0.55;
+  }
+
+  .preview li.done .pbar span {
+    opacity: 1;
+  }
+
+  .psize,
+  .pfiles {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pstate {
+    color: var(--accent);
+  }
+
+  .scanning .secondary {
+    margin-top: var(--space-4);
+  }
+
+  .pulse {
+    width: 40px;
+    height: 40px;
+    border: 3px solid var(--bar-track);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 900ms linear infinite;
+  }
+
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .crumbs {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .crumb {
+    padding: 2px var(--space-2);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-2);
+  }
+
+  .crumb:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
+
+  .crumb.here {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .sep {
+    color: var(--text-3);
+  }
+
+  .segmented {
+    display: inline-flex;
+    padding: 2px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+  }
+
+  .segmented button {
+    padding: 3px var(--space-3);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-2);
+  }
+
+  .segmented button.on {
+    background: var(--surface);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--shadow);
+  }
+
+  .stats {
+    display: flex;
+    gap: var(--space-6);
+  }
+
+  .stats div {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .big {
+    font: 600 var(--text-xl) / 1.2 var(--font-display);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .stats .label {
+    color: var(--text-2);
+    font-size: var(--text-sm);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 420px;
+  }
+
+  .notice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-md);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    font-size: var(--text-sm);
+  }
+
+  .notice ul {
+    flex-basis: 100%;
+    margin: 0;
+    padding-left: var(--space-5);
+    max-height: 120px;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+  }
+
+  .notice .reason {
+    opacity: 0.8;
+  }
+
+  .link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    text-decoration: underline;
+  }
+
+  .split {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .divider {
+    flex: none;
+    height: 10px;
+    margin: 1px 0;
+    cursor: row-resize;
+    touch-action: none;
+    background: linear-gradient(var(--border), var(--border)) center / 48px 3px no-repeat;
+    border-radius: 2px;
+  }
+
+  .divider:hover {
+    background-image: linear-gradient(var(--accent), var(--accent));
+  }
+
+  .mappane {
+    display: flex;
+    flex-grow: 0;
+    flex-shrink: 1;
+    min-height: 80px;
+  }
+
+  .maptoggle {
+    gap: var(--space-1);
+    width: auto;
+    padding: 0 var(--space-2);
+  }
+
+  .maptoggle.on {
+    color: var(--accent);
+  }
+
+  .top {
+    display: flex;
+    flex-grow: 0;
+    flex-shrink: 1;
+    min-height: 120px;
+  }
+
+  .vdivider {
+    flex: none;
+    width: 10px;
+    margin: 0 1px;
+    cursor: col-resize;
+    touch-action: none;
+    background: linear-gradient(var(--border), var(--border)) center / 3px 48px no-repeat;
+    border-radius: 2px;
+  }
+
+  .vdivider:hover {
+    background-image: linear-gradient(var(--accent), var(--accent));
+  }
+
+  .typespane {
+    display: flex;
+    flex: none;
+    min-height: 0;
+  }
+
+  .typespane > :global(*) {
+    flex: 1;
+  }
+
+  .sidetabs {
+    display: flex;
+    gap: 2px;
+    margin-left: calc(-1 * var(--space-2));
+  }
+
+  .sidetabs button {
+    padding: 3px var(--space-2);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-2);
+    font: inherit;
+    font-weight: 600;
+  }
+
+  .sidetabs button:hover {
+    background: var(--surface-hover);
+  }
+
+  .sidetabs button.on {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+
+  .filterbar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex: none;
+    padding: var(--space-1) var(--space-3);
+    border-bottom: 1px solid var(--border);
+    background: var(--accent-soft);
+    font-size: var(--text-sm);
+  }
+
+  .filterbar span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .table {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 120px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+
+  .table :global(.row.head) {
+    height: 34px;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--surface-2);
+    color: var(--text-2);
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+
+  .table :global(.row.head:hover) {
+    background: var(--surface-2);
+  }
+
+  .table :global(.row.head .name) {
+    padding-left: calc(var(--space-3) + 20px);
+  }
+
+  .bar-head {
+    padding-left: var(--space-2);
+  }
+
+  .body {
+    flex: 1;
+    overflow: auto;
+    padding: var(--space-1);
+  }
+
+  .empty {
+    padding: var(--space-5);
+    color: var(--text-3);
+    text-align: center;
+  }
+
+  .error {
+    position: fixed;
+    right: var(--space-5);
+    bottom: var(--space-5);
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    max-width: 480px;
+    padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+    border-radius: var(--radius-md);
+    color: var(--danger);
+    background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+</style>

@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "app/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+shifttree-core = { path = "crates/shifttree-core" }
+scan-ntfs = { path = "crates/scan-ntfs" }
+scan-walk = { path = "crates/scan-walk" }
+shifttree-scan = { path = "crates/shifttree-scan" }
+rules = { path = "crates/rules" }
+recycle = { path = "crates/recycle" }
+dupes = { path = "crates/dupes" }
+treemap = { path = "crates/treemap" }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true
