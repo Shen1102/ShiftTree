@@ -13,7 +13,9 @@ rust-version.workspace = true
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "shifttree_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Only what the desktop app links. The template's "staticlib" and "cdylib" are for phones,
+# and the first left a 750 MB file behind for every build.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

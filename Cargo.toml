@@ -23,6 +23,14 @@ unwrap_used = "deny"
 expect_used = "warn"
 panic = "warn"
 
+# Debug information is most of a build's size. Keep file and line numbers for our own
+# crates, for readable backtraces, and none for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = true
 codegen-units = 1
