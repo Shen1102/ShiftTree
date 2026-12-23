@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
-use dupes::{Options, confirm, find, same_size};
+use dupes::{Fingerprints, Options, confirm, find, same_size};
 use shifttree_core::{EntryId, EntryKind, RawEntry, Tree, TreeBuilder};
 
 const MIB: usize = 1 << 20;
@@ -44,11 +45,13 @@ fn names(t: &Tree, ids: &[EntryId]) -> Vec<String> {
     v
 }
 
-fn opts() -> Options<'static> {
-    static NO: AtomicBool = AtomicBool::new(false);
+static NO: AtomicBool = AtomicBool::new(false);
+
+fn opts(known: &Fingerprints) -> Options<'_> {
     Options {
         min_size: MIB as u64,
         cancel: &NO,
+        known,
     }
 }
 
@@ -121,7 +124,7 @@ fn identical_files_are_found_and_confirmed() {
     write(&dir.join(r"copy\deeper\a-again.bin"), &a);
     write(&dir.join("other.bin"), &content(3 * MIB, 2));
     let t = scan(&dir);
-    let groups = find(&t, &opts(), &mut |_, _| {});
+    let groups = find(&t, &opts(&Fingerprints::default()), &mut |_, _| {});
     assert_eq!(groups.len(), 1, "{groups:?}");
     let g = &groups[0];
     assert_eq!(names(&t, &g.files), ["a (1).bin", "a-again.bin", "a.bin"]);
@@ -144,7 +147,7 @@ fn a_difference_the_fingerprint_misses_is_caught_by_confirming() {
     write(&dir.join("a.bin"), &a);
     write(&dir.join("b.bin"), &b);
     let t = scan(&dir);
-    let groups = find(&t, &opts(), &mut |_, _| {});
+    let groups = find(&t, &opts(&Fingerprints::default()), &mut |_, _| {});
     assert_eq!(groups.len(), 1, "probable duplicates");
     assert!(confirm(&t, &groups[0]).is_empty(), "not really the same");
 }
@@ -164,7 +167,7 @@ fn biggest_savings_come_first_and_vanished_files_are_left_out() {
     let t = scan(&dir);
     fs::remove_file(dir.join("gone2")).unwrap_or_else(|e| unreachable!("{e}"));
     let mut seen = 0;
-    let groups = find(&t, &opts(), &mut |done, total| {
+    let groups = find(&t, &opts(&Fingerprints::default()), &mut |done, total| {
         assert!(done <= total);
         seen = done;
     });
@@ -189,8 +192,106 @@ fn cancelling_stops_with_nothing() {
         &Options {
             min_size: MIB as u64,
             cancel: &cancel,
+            known: &Fingerprints::default(),
         },
         &mut |_, _| {},
     );
     assert!(groups.is_empty());
+}
+
+/// Overwrites one byte the fingerprint reads, then sets the modified time.
+fn change(path: &Path, bytes: &[u8], modified: SystemTime) {
+    let mut b = bytes.to_vec();
+    b[0] ^= 0xFF;
+    write(path, &b);
+    let f = fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    f.set_modified(modified)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+}
+
+fn modified(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+#[test]
+fn unchanged_files_are_not_read_again_but_changed_ones_are() {
+    let dir = sandbox("known");
+    let a = content(MIB, 8);
+    write(&dir.join("a"), &a);
+    write(&dir.join("b"), &a);
+    let t = scan(&dir);
+    let known = Fingerprints::default();
+    assert_eq!(find(&t, &opts(&known), &mut |_, _| {}).len(), 1);
+
+    // Different content behind the same size and time: only reading it would tell.
+    let when = modified(&dir.join("b"));
+    change(&dir.join("b"), &a, when);
+    let mut last = (0, 0);
+    let groups = find(&t, &opts(&known), &mut |d, n| last = (d, n));
+    assert_eq!(groups.len(), 1, "taken from memory, not read");
+    assert_eq!(last, (2, 2), "remembered files count as done");
+
+    change(&dir.join("b"), &a, when + Duration::from_millis(5));
+    let groups = find(&t, &opts(&known), &mut |_, _| {});
+    assert!(groups.is_empty(), "a newer file is read again");
+}
+
+#[test]
+fn fingerprints_survive_saving_and_a_damaged_file_is_ignored() {
+    let dir = sandbox("saved");
+    let a = content(MIB, 9);
+    write(&dir.join("a"), &a);
+    write(&dir.join("b"), &a);
+    let t = scan(&dir);
+    let known = Fingerprints::default();
+    find(&t, &opts(&known), &mut |_, _| {});
+    let file = dir.join("store").join("fingerprints.bin");
+    known.save(&file).unwrap_or_else(|e| unreachable!("{e}"));
+
+    let when = modified(&dir.join("b"));
+    change(&dir.join("b"), &a, when);
+    let loaded = Fingerprints::load(&file);
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(find(&t, &opts(&loaded), &mut |_, _| {}).len(), 1);
+
+    let mut bytes = fs::read(&file).unwrap_or_else(|e| unreachable!("{e}"));
+    bytes[40] ^= 1;
+    write(&file, &bytes);
+    assert_eq!(Fingerprints::load(&file).len(), 0, "damaged");
+    write(&file, b"short");
+    assert_eq!(Fingerprints::load(&file).len(), 0, "cut short");
+    assert_eq!(Fingerprints::load(&dir.join("missing")).len(), 0);
+}
+
+#[test]
+fn stopping_keeps_what_was_read_for_next_time() {
+    let dir = sandbox("resume");
+    let a = content(MIB, 10);
+    for i in 0..200 {
+        write(&dir.join(format!("f{i}")), &a);
+    }
+    let t = scan(&dir);
+    let known = Fingerprints::default();
+    let cancel = AtomicBool::new(false);
+    let groups = find(
+        &t,
+        &Options {
+            min_size: MIB as u64,
+            cancel: &cancel,
+            known: &known,
+        },
+        &mut |done, _| {
+            if done >= 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(groups.is_empty());
+    assert!((1..=200).contains(&known.len()), "{}", known.len());
+    assert_eq!(find(&t, &opts(&known), &mut |_, _| {})[0].files.len(), 200);
 }

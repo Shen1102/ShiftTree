@@ -57,6 +57,29 @@ pub fn open_store() -> Result<LocalSnapshotStore, SnapshotError> {
     )
 }
 
+/// Fingerprints are not saved if less than this is free on the drive. They take a few MB
+/// at most, so they may be saved where Snapshots are not.
+const FINGERPRINTS_KEEP_FREE: u64 = 1 << 30;
+
+fn fingerprints_file() -> PathBuf {
+    data_dir().join("fingerprints.bin")
+}
+
+/// The file fingerprints remembered from earlier duplicate searches.
+pub fn load_fingerprints() -> dupes::Fingerprints {
+    dupes::Fingerprints::load(&fingerprints_file())
+}
+
+/// Remembers them for the next run. Failing only makes that search slower.
+pub fn save_fingerprints(known: &dupes::Fingerprints) {
+    let dir = data_dir();
+    let room = std::fs::create_dir_all(&dir).is_ok()
+        && recycle::drive_free(&dir).is_some_and(|(_, free)| free >= FINGERPRINTS_KEEP_FREE);
+    if room {
+        let _ = known.save(&fingerprints_file());
+    }
+}
+
 /// Seconds since 1970, for when a Scan finished.
 pub fn now() -> u64 {
     std::time::SystemTime::now()

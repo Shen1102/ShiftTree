@@ -99,7 +99,7 @@ A Snapshot the user has marked to be kept forever, exempt from Retention.
 _Avoid_: Locked, starred
 
 **Data Folder**:
-Where ShiftTree keeps saved Snapshots and the user's own Cleanup Rules; chosen by the user, and never filled past what the drive can spare.
+Where ShiftTree keeps saved Snapshots, remembered file fingerprints and the user's own Cleanup Rules; chosen by the user, and never filled past what the drive can spare.
 _Avoid_: app data, profile folder
 
 **Retention**:

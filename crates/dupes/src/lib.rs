@@ -7,23 +7,30 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 
+mod known;
+
+pub use known::Fingerprints;
 use rayon::prelude::*;
 use shifttree_core::{EntryId, EntryKind, SizeKind, Tree};
 
 /// Bytes read from each of a file's head, middle and tail for its fingerprint.
 const SAMPLE: u64 = 64 << 10;
-/// Files are read by this many threads at once: enough for an SSD, gentle on a disk.
-const THREADS: usize = 4;
-/// Progress is reported after each batch of this many files.
-const BATCH: usize = 64;
+/// Files are read by one thread per processor, up to this many. Nearly all the time goes
+/// to opening them (antivirus checks each file then, about 60 ms of processor work), so
+/// more threads than processors gain nothing.
+const MAX_THREADS: usize = 16;
 
 pub struct Options<'a> {
     /// Smaller files are not looked at.
     pub min_size: u64,
     /// Set to stop; `find` then returns nothing.
     pub cancel: &'a AtomicBool,
+    /// Fingerprints from earlier searches; files unchanged since are not opened again.
+    /// This search's are added, also when it is stopped.
+    pub known: &'a Fingerprints,
 }
 
 /// Files with the same content (as far as checked).
@@ -77,25 +84,38 @@ pub fn find(
     let candidates = same_size(tree, opts.min_size);
     let files: Vec<EntryId> = candidates.iter().flatten().copied().collect();
     let total = files.len();
-    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(THREADS).build() else {
-        return Vec::new();
-    };
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(4, MAX_THREADS);
     let mut prints: HashMap<EntryId, [u8; 32]> = HashMap::with_capacity(total);
-    for (n, batch) in files.chunks(BATCH).enumerate() {
-        if opts.cancel.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        let done: Vec<(EntryId, Option<[u8; 32]>)> = pool.install(|| {
-            batch
-                .par_iter()
-                .map(|&e| {
+    let next = AtomicUsize::new(0);
+    let (send, results) = mpsc::channel();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            let (send, next, files) = (send.clone(), &next, &files);
+            s.spawn(move || {
+                while !opts.cancel.load(Ordering::Relaxed) {
+                    let Some(&e) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
                     let size = tree.size(e, SizeKind::Logical);
-                    (e, fingerprint(&tree.os_path(e), size).ok())
-                })
-                .collect()
-        });
-        prints.extend(done.into_iter().filter_map(|(e, p)| Some((e, p?))));
-        progress((n * BATCH + batch.len()).min(total), total);
+                    let print = opts.known.fingerprint(&tree.os_path(e), size).ok();
+                    if send.send((e, print)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        for (done, (e, print)) in results.iter().enumerate() {
+            if let Some(p) = print {
+                prints.insert(e, p);
+            }
+            progress(done + 1, total);
+        }
+    });
+    if opts.cancel.load(Ordering::Relaxed) {
+        return Vec::new();
     }
     let mut out = Vec::new();
     for group in candidates {
@@ -161,15 +181,11 @@ pub fn sort_groups(groups: &mut [DupGroup]) {
 }
 
 /// BLAKE3 of the size and the head, middle and tail of the file (all of it when small).
-fn fingerprint(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
-    let mut f = File::open(path)?;
-    if f.metadata()?.len() != size {
-        return Err(std::io::Error::other("changed since the scan"));
-    }
+fn fingerprint(f: &mut File, size: u64) -> std::io::Result<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     h.update(&size.to_le_bytes());
     if size <= 3 * SAMPLE {
-        std::io::copy(&mut f, &mut h)?;
+        std::io::copy(f, &mut h)?;
     } else {
         let mut buf = vec![0u8; SAMPLE as usize];
         for at in [0, size / 2 - SAMPLE / 2, size - SAMPLE] {

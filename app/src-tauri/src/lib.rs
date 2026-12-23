@@ -7,7 +7,7 @@ mod view;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
 use scan_walk::RowKind;
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use shifttree_core::{EntryId, SizeKind, Tree};
 use shifttree_scan::client::{Launch, Outcome, ScanError, Scanner, Update};
 use shifttree_scan::protocol::Mode;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 /// The most recent Tree, the cancel switch of a Scan in progress, and the admin
@@ -41,6 +41,8 @@ struct AppState {
     reclaim: ForTree<Arc<[bool]>>,
     /// The last duplicates found, for the Tree they were found in.
     dupes: ForTree<Vec<dupes::DupGroup>>,
+    /// Fingerprints from earlier duplicate searches, loaded at the first one.
+    fingerprints: OnceLock<dupes::Fingerprints>,
     /// The cancel switch of a duplicate search in progress.
     dupes_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// The cancel switch of a delete in progress.
@@ -1194,12 +1196,15 @@ async fn find_duplicates(
     let t = tree.clone();
     let c = cancel.clone();
     let groups = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let known = state.fingerprints.get_or_init(saved::load_fingerprints);
         let mut last = Instant::now();
-        dupes::find(
+        let groups = dupes::find(
             &t,
             &dupes::Options {
                 min_size: min_size.max(1),
                 cancel: &c,
+                known,
             },
             &mut |done, total| {
                 if done == total || last.elapsed().as_millis() >= 100 {
@@ -1207,7 +1212,9 @@ async fn find_duplicates(
                     let _ = app.emit("dupes-progress", DupesProgress { done, total });
                 }
             },
-        )
+        );
+        saved::save_fingerprints(known);
+        groups
     })
     .await
     .map_err(|e| e.to_string())?;

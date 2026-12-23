@@ -16,15 +16,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let candidates: usize = dupes::same_size(&tree, 1 << 20).iter().map(Vec::len).sum();
     println!("candidates: {candidates} files in {:?}", t1.elapsed());
     let cancel = AtomicBool::new(false);
+    let known = dupes::Fingerprints::default();
+    let opts = dupes::Options {
+        min_size: 1 << 20,
+        cancel: &cancel,
+        known: &known,
+    };
     let t2 = Instant::now();
-    let groups = dupes::find(
-        &tree,
-        &dupes::Options {
-            min_size: 1 << 20,
-            cancel: &cancel,
-        },
-        &mut |_, _| {},
-    );
+    let groups = dupes::find(&tree, &opts, &mut |_, _| {});
     let wasted: u64 = groups.iter().map(dupes::DupGroup::wasted).sum();
     println!(
         "probable: {} groups, {} MiB wasted, in {:?}",
@@ -32,6 +31,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         wasted >> 20,
         t2.elapsed()
     );
+    let t = Instant::now();
+    let again = dupes::find(&tree, &opts, &mut |_, _| {});
+    println!("again: {} groups in {:?}", again.len(), t.elapsed());
     let t3 = Instant::now();
     let mut sure = 0u64;
     for g in groups.iter().take(20) {
