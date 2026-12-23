@@ -56,6 +56,14 @@ export function ease(t: number): number {
   return 1 - (1 - c) ** 3;
 }
 
+/** Copies one rectangle; a `subarray` per tile would create an object each time. */
+function copyRect(rs: Float32Array, ri: number, out: Float32Array, o: number) {
+  out[o] = rs[ri];
+  out[o + 1] = rs[ri + 1];
+  out[o + 2] = rs[ri + 2];
+  out[o + 3] = rs[ri + 3];
+}
+
 /** Writes into `out[o..o+4]` rectangle `r` (at `ri` in `rs`) moved from box `a` to box `b`. */
 function remap(rs: Float32Array, ri: number, a: Float32Array, ai: number, b: Float32Array, bi: number, out: Float32Array, o: number) {
   const ax = a[ai], ay = a[ai + 1], aw = a[ai + 2] || 1, ah = a[ai + 3] || 1;
@@ -116,12 +124,12 @@ export function startRects(prev: LayoutLike, next: LayoutLike): { from: Float32A
     const id = next.ids[i];
     const old = next.kinds[i] === KIND_MORE ? more.get(id) : files.get(id);
     if (old >= 0) {
-      from.set(prev.rects.subarray(old * 4, old * 4 + 4), o);
+      copyRect(prev.rects, old * 4, from, o);
       continue;
     }
     const anchor = resolve(next.parents[i]);
     if (anchor < 0) {
-      from.set(next.rects.subarray(o, o + 4), o);
+      copyRect(next.rects, o, from, o);
       fade[i] = 1;
       continue;
     }
