@@ -15,7 +15,7 @@ From [research/feature-adoption.md](research/feature-adoption.md) Phase 0: long 
 - Windows 11 Fluent look, dark + light, design tokens for later restyles
 
 ## v1.x
-- ◐ Duplicate finder by content (size → partial hash → full hash), hardlink-aware: finding and checking done; deleting copies still to do
+- ◐ Duplicate finder by content (size → partial hash → full hash), hardlink-aware: finding, checking and deleting copies done; replacing copies with hardlinks still to do
 - Live updates from the USN journal ("instant rescan")
 - Sunburst view
 - CSV / JSON export, headless CLI

@@ -9,5 +9,6 @@ To keep that promise:
 - **Items are deleted through their real path**, so a `subst` drive letter or a junction on the way cannot point the operation somewhere else, or past the Recycle Bin.
 - **The drive's Recycle Bin must be able to take it**, from Windows' own per-drive settings: a fixed drive, its Recycle Bin not turned off, the item no bigger than the bin holds. When this cannot be confirmed, the item is skipped. Windows is also asked to warn rather than delete for good.
 - **One item at a time**: a file in use or an item that needs administrator rights fails on its own and the rest continue; cancelling stops before the next item.
+- **A duplicate goes only while an identical file stays**: just before each one goes, every byte is compared with a file of its group that isn't being deleted, and that file is held open, so nothing can change or delete it until the copy is in the Recycle Bin. Another name of the same file doesn't count, nor does anything already in the Recycle Bin.
 
 Afterwards the Scan is updated as a fresh Scan without the moved items would be (`Tree::without`), and the report gives each item's outcome, the free space before and after, and what the Recycle Bin now holds, because moving to it frees no space until it is emptied.

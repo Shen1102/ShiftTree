@@ -8,8 +8,13 @@ rust-version.workspace = true
 
 [dependencies]
 shifttree-core.workspace = true
+rules.workspace = true
 blake3 = "1"
 rayon = "1"
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_Storage_FileSystem"]
 
 [dev-dependencies]
 scan-walk.workspace = true

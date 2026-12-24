@@ -4,17 +4,17 @@
   import { onMount } from "svelte";
   import * as api from "./api";
   import { formatBytes, formatCount, type Deleted, type Review, type Risk } from "./api";
-  import type { Picks } from "./picks";
 
   interface Props {
-    picks: Picks;
-    /** Ids the page holds on to; their new ids come back in `ondeleted`. */
-    keep: number[];
+    /** What would be moved: at most `limit` items listed. */
+    load: (limit: number) => Promise<Review>;
+    /** Moves exactly those items. */
+    remove: () => Promise<Deleted>;
     ondeleted: (d: Deleted) => void;
     onclose: () => void;
   }
 
-  let { picks, keep, ondeleted, onclose }: Props = $props();
+  let { load, remove, ondeleted, onclose }: Props = $props();
 
   /** Items listed on the Review screen; the rest are counted. */
   const LIMIT = 1000;
@@ -30,13 +30,13 @@
   let stopping = $state(false);
 
   const cautionCount = $derived(review ? review.items.filter((i) => i.risk === "caution").length : 0);
+  const copies = $derived(!!review?.items.some((i) => i.stays));
   const canGo = $derived(!!review && review.count > 0 && (review.caution === 0 || understood));
   const notMoved = $derived(result ? result.items.filter((i) => i.outcome !== "moved") : []);
 
   onMount(() => {
     dialog?.showModal();
-    api
-      .review(picks, LIMIT)
+    load(LIMIT)
       .then((r) => {
         review = r;
         phase = "review";
@@ -51,7 +51,7 @@
     phase = "deleting";
     progress = { done: 0, total: review.count };
     try {
-      result = await api.deletePicked(picks, keep);
+      result = await remove();
       phase = "done";
       ondeleted(result);
     } catch (e) {
@@ -86,8 +86,13 @@
     </h2>
     <p class="lead">
       <strong>{formatBytes(review.safe + review.caution)}</strong> will go to the Recycle Bin, where you can still
-      restore anything. The space comes back once you empty it. Each item is checked again just before it goes and
-      skipped if it changed since the scan.
+      restore anything. The space comes back once you empty it.
+      {#if copies}
+        One copy of each file stays. Every byte is compared with it just before a copy goes, and the copy is skipped if
+        anything differs.
+      {:else}
+        Each item is checked again just before it goes and skipped if it changed since the scan.
+      {/if}
     </p>
     <p class="split">
       <span class="badge safe">Safe</span> {formatBytes(review.safe)}
@@ -109,6 +114,7 @@
           <span class="iname" title={item.path}>{item.row.name}</span>
           <span class="isize">{formatBytes(item.row.onDisk)}</span>
           <span class="iwhere">{folderOf(item.path, item.row.name)}</span>
+          {#if item.stays}<span class="istays" title={item.stays}>Stays: {item.stays}</span>{/if}
           {#if item.risk !== "safe"}
             <span class="iwarn"><span class="badge {item.risk}">{RISK[item.risk]}</span> {item.warnings.join("; ")}</span>
           {/if}
@@ -249,6 +255,7 @@
     grid-template-areas:
       "iname isize"
       "iwhere iwhere"
+      "istays istays"
       "iwarn iwarn";
     column-gap: var(--space-2);
     padding: var(--space-1) var(--space-3);
@@ -279,6 +286,15 @@
     grid-area: iwhere;
     overflow: hidden;
     color: var(--text-3);
+    font-size: var(--text-xs);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .istays {
+    grid-area: istays;
+    overflow: hidden;
+    color: var(--text-2);
     font-size: var(--text-xs);
     text-overflow: ellipsis;
     white-space: nowrap;

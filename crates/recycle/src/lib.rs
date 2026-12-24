@@ -122,6 +122,31 @@ pub fn move_to_recycle_bin(
     cancel: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Report {
+    move_if(
+        tree,
+        ids,
+        protected,
+        bins,
+        &mut |_| Ok(None),
+        cancel,
+        progress,
+    )
+}
+
+/// A last check of an item just before it goes: why not, or a file to hold open until
+/// it is gone.
+pub type LastCheck<'a> = dyn FnMut(EntryId) -> Result<Option<std::fs::File>, String> + 'a;
+
+/// [`move_to_recycle_bin`], with one more check of each item after all the others.
+pub fn move_if(
+    tree: &Tree,
+    ids: &[EntryId],
+    protected: &Protected,
+    bins: &dyn Bins,
+    last_check: &mut LastCheck<'_>,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Report {
     let mut report = Report::default();
     let mut roots: Vec<String> = Vec::new();
     for &id in ids {
@@ -146,13 +171,16 @@ pub fn move_to_recycle_bin(
             }
             break;
         }
-        let outcome = move_one(tree, id, protected, bins);
+        let outcome = move_one(tree, id, protected, bins, last_check);
         if let Outcome::Moved { size } = outcome {
             report.moved += size;
         }
         report.results.push((id, outcome));
         progress(i + 1, ids.len());
     }
+    // Stopped during the last item's check.
+    report.cancelled |= cancel.load(std::sync::atomic::Ordering::Relaxed)
+        && matches!(report.results.last(), Some((_, Outcome::Skipped(_))));
 
     report.drives = roots
         .iter()
@@ -171,7 +199,13 @@ pub fn move_to_recycle_bin(
     report
 }
 
-fn move_one(tree: &Tree, id: EntryId, protected: &Protected, bins: &dyn Bins) -> Outcome {
+fn move_one(
+    tree: &Tree,
+    id: EntryId,
+    protected: &Protected,
+    bins: &dyn Bins,
+    last_check: &mut LastCheck<'_>,
+) -> Outcome {
     let size = match recheck(tree, id, protected) {
         Ok(size) => size,
         Err(why) => return Outcome::Skipped(why),
@@ -183,6 +217,10 @@ fn move_one(tree: &Tree, id: EntryId, protected: &Protected, bins: &dyn Bins) ->
     if let Err(why) = bins.can_take(&real, size) {
         return Outcome::Skipped(why);
     }
+    let _held = match last_check(id) {
+        Ok(held) => held,
+        Err(why) => return Outcome::Skipped(why),
+    };
     match recycle_one(&real) {
         Ok(()) => Outcome::Moved { size },
         Err(why) => Outcome::Failed(why),

@@ -5,6 +5,7 @@ mod drives;
 mod saved;
 mod view;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -868,6 +869,8 @@ struct ReviewItem {
     risk: &'static str,
     rule: String,
     warnings: Vec<String>,
+    /// For a duplicate: a copy that stays.
+    stays: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -948,6 +951,7 @@ async fn review(
                 risk: risk_name(s.risk),
                 rule: s.rule.clone(),
                 warnings: s.warnings.clone(),
+                stays: None,
             })
             .collect(),
         drives,
@@ -1022,17 +1026,38 @@ async fn delete_picked(
         .iter()
         .map(|s| s.entry)
         .collect();
+    move_to_bin(app, &state, tree, ids, None, keep).await
+}
+
+/// Moves `ids` to the Recycle Bin and updates the Scan, and the duplicates found in it,
+/// without them. With `kept` (for each id, the copies that stay), each must first match
+/// one of those byte for byte.
+async fn move_to_bin(
+    app: AppHandle,
+    state: &AppState,
+    tree: Arc<Tree>,
+    ids: Vec<EntryId>,
+    kept: Option<HashMap<EntryId, Vec<PathBuf>>>,
+    keep: Vec<u32>,
+) -> Result<Deleted, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     *lock(&state.delete_cancel) = Some(cancel.clone());
-    let protected = rules_of(&state).protected.clone();
+    let protected = rules_of(state).protected.clone();
     let t = tree.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
         let mut last = std::time::Instant::now();
-        recycle::move_to_recycle_bin(
+        recycle::move_if(
             &t,
             &ids,
             &protected,
             &recycle::WindowsBins,
+            &mut |id| match &kept {
+                None => Ok(None),
+                Some(kept) => {
+                    let stay = kept.get(&id).map_or(&[][..], Vec::as_slice);
+                    dupes::verify_copy(&t.os_path(id), stay, &cancel).map(Some)
+                }
+            },
             &cancel,
             &mut |done, total| {
                 if done == total || last.elapsed().as_millis() >= 100 {
@@ -1061,7 +1086,15 @@ async fn delete_picked(
         let mut current = lock(&state.tree);
         // Only if no new Scan replaced it meanwhile.
         if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &tree)) {
-            *current = Some(Arc::new(after));
+            let after = Arc::new(after);
+            let mut found = lock(&state.dupes);
+            if let Some((k, groups)) = found.as_mut()
+                && std::ptr::eq(k.as_ptr(), Arc::as_ptr(&tree))
+            {
+                *groups = dupes::remap(groups, &remap);
+                *k = Arc::downgrade(&after);
+            }
+            *current = Some(after);
         }
     }
     Ok(Deleted {
@@ -1120,6 +1153,11 @@ const DUPES_SHOWN: usize = 500;
 struct DupFile {
     row: view::Row,
     path: String,
+    risk: &'static str,
+    /// Why it isn't simply safe to delete.
+    why: Option<String>,
+    /// When it last changed (Unix seconds), if known.
+    modified: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -1146,7 +1184,14 @@ struct Duplicates {
     cancelled: bool,
 }
 
-fn duplicates_view(tree: &Tree, groups: &[dupes::DupGroup], cancelled: bool) -> Duplicates {
+fn duplicates_view(
+    state: &AppState,
+    tree: &Tree,
+    groups: &[dupes::DupGroup],
+    cancelled: bool,
+) -> Duplicates {
+    let rules = rules_of(state);
+    let mut judge = dupes::Judge::new(tree, &rules.protected);
     Duplicates {
         count: groups.len(),
         wasted: groups.iter().map(dupes::DupGroup::wasted).sum(),
@@ -1164,9 +1209,15 @@ fn duplicates_view(tree: &Tree, groups: &[dupes::DupGroup], cancelled: bool) -> 
                 files: g
                     .files
                     .iter()
-                    .map(|&e| DupFile {
-                        row: view::row(tree, e),
-                        path: tree.path(e),
+                    .map(|&e| {
+                        let (risk, why) = judge.risk(e);
+                        DupFile {
+                            row: view::row(tree, e),
+                            path: tree.path(e),
+                            risk: risk_name(risk),
+                            why,
+                            modified: tree.modified(e),
+                        }
                     })
                     .collect(),
             })
@@ -1219,20 +1270,130 @@ async fn find_duplicates(
     .await
     .map_err(|e| e.to_string())?;
     let cancelled = cancel.load(Ordering::Relaxed);
-    let view = duplicates_view(&tree, &groups, cancelled);
+    let view = duplicates_view(&state, &tree, &groups, cancelled);
     *lock(&state.dupes) = Some((Arc::downgrade(&tree), groups));
     Ok(view)
 }
 
 /// The duplicates last found in this Scan, if any (the tab shows them again).
 #[tauri::command]
-fn duplicates(state: State<'_, AppState>) -> Result<Option<Duplicates>, String> {
+async fn duplicates(state: State<'_, AppState>) -> Result<Option<Duplicates>, String> {
     let tree = current_tree(&state)?;
-    let slot = lock(&state.dupes);
-    Ok(slot
+    Ok(found_in(&state, &tree)
+        .ok()
+        .map(|groups| duplicates_view(&state, &tree, &groups, false)))
+}
+
+/// The duplicates last found in `tree`.
+fn found_in(state: &AppState, tree: &Arc<Tree>) -> Result<Vec<dupes::DupGroup>, String> {
+    lock(&state.dupes)
         .as_ref()
-        .filter(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(&tree)))
-        .map(|(_, groups)| duplicates_view(&tree, groups, false)))
+        .filter(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(tree)))
+        .map(|(_, groups)| groups.clone())
+        .ok_or_else(|| "The scan changed since; find duplicates again".into())
+}
+
+/// The copies in the listed groups that a keep rule would delete, for ticking.
+#[tauri::command]
+async fn extra_copies(state: State<'_, AppState>, keep: String) -> Result<Vec<u32>, String> {
+    let keep = match keep.as_str() {
+        "outside-downloads" => dupes::Keep::OutsideDownloads,
+        "oldest" => dupes::Keep::Oldest,
+        "newest" => dupes::Keep::Newest,
+        "shortest-path" => dupes::Keep::ShortestPath,
+        _ => return Err(format!("unknown keep rule {keep}")),
+    };
+    let tree = current_tree(&state)?;
+    let groups = found_in(&state, &tree)?;
+    let rules = rules_of(&state);
+    let mut judge = dupes::Judge::new(&tree, &rules.protected);
+    Ok(groups
+        .iter()
+        .take(DUPES_SHOWN)
+        .flat_map(|g| dupes::extra_copies(&mut judge, g, keep))
+        .map(EntryId::index)
+        .collect())
+}
+
+/// The Review screen for ticked copies, like [`review`] for the Cleanup tab.
+#[tauri::command]
+async fn review_copies(
+    state: State<'_, AppState>,
+    ids: Vec<u32>,
+    limit: usize,
+) -> Result<Review, String> {
+    let tree = current_tree(&state)?;
+    let mut plan = copies_plan(&state, &tree, &ids)?;
+    plan.sort_by_key(|(e, _)| std::cmp::Reverse(tree.size(*e, SizeKind::OnDisk)));
+    let rules = rules_of(&state);
+    let mut judge = dupes::Judge::new(&tree, &rules.protected);
+    let (mut safe, mut caution) = (0, 0);
+    let mut items = Vec::new();
+    // Those that need care are always listed, before the others.
+    let mut rest = Vec::new();
+    for (e, stay) in &plan {
+        let (risk, why) = judge.risk(*e);
+        let size = tree.size(*e, SizeKind::OnDisk);
+        let item = ReviewItem {
+            row: view::row(&tree, *e),
+            path: tree.path(*e),
+            risk: risk_name(risk),
+            rule: String::new(),
+            warnings: why.into_iter().collect(),
+            stays: stay.first().map(|&s| tree.path(s)),
+        };
+        if risk == rules::Risk::Safe {
+            safe += size;
+            rest.push(item);
+        } else {
+            caution += size;
+            items.push(item);
+        }
+    }
+    rest.truncate(limit.saturating_sub(items.len()));
+    items.append(&mut rest);
+    Ok(Review {
+        count: plan.len(),
+        safe,
+        caution,
+        items,
+        // A Scan is of one drive.
+        drives: plan
+            .first()
+            .and_then(|(e, _)| recycle::drive_free(&tree.os_path(*e)))
+            .map(|(root, free)| DriveFree { root, free })
+            .into_iter()
+            .collect(),
+    })
+}
+
+/// Moves ticked copies to the Recycle Bin, like [`delete_picked`]. Each is compared
+/// byte for byte with a copy that stays just before it goes.
+#[tauri::command]
+async fn delete_copies(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<u32>,
+    keep: Vec<u32>,
+) -> Result<Deleted, String> {
+    let tree = current_tree(&state)?;
+    let plan = copies_plan(&state, &tree, &ids)?;
+    let ids = plan.iter().map(|(e, _)| *e).collect();
+    let kept = plan
+        .into_iter()
+        .map(|(e, stay)| (e, stay.into_iter().map(|s| tree.os_path(s)).collect()))
+        .collect();
+    move_to_bin(app, &state, tree, ids, Some(kept), keep).await
+}
+
+/// Each ticked copy with the copies that stay ([`dupes::plan`]).
+fn copies_plan(
+    state: &AppState,
+    tree: &Arc<Tree>,
+    ids: &[u32],
+) -> Result<Vec<(EntryId, Vec<EntryId>)>, String> {
+    let ids: Vec<EntryId> = ids.iter().filter_map(|&i| tree.entry(i)).collect();
+    dupes::plan(&found_in(state, tree)?, &ids)
 }
 
 #[tauri::command]
@@ -1250,19 +1411,10 @@ async fn confirm_duplicates(
     index: usize,
 ) -> Result<Duplicates, String> {
     let tree = current_tree(&state)?;
-    let group = {
-        let slot = lock(&state.dupes);
-        let Some((_, groups)) = slot
-            .as_ref()
-            .filter(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(&tree)))
-        else {
-            return Err("The scan changed since; find duplicates again".into());
-        };
-        groups
-            .get(index)
-            .cloned()
-            .ok_or("That group is no longer there")?
-    };
+    let group = found_in(&state, &tree)?
+        .get(index)
+        .cloned()
+        .ok_or("That group is no longer there")?;
     let t = tree.clone();
     let sure = tauri::async_runtime::spawn_blocking(move || dupes::confirm(&t, &group))
         .await
@@ -1278,7 +1430,9 @@ async fn confirm_duplicates(
         groups.splice(index..=index, sure);
         dupes::sort_groups(groups);
     }
-    Ok(duplicates_view(&tree, groups, false))
+    let groups = groups.clone();
+    drop(slot);
+    Ok(duplicates_view(&state, &tree, &groups, false))
 }
 
 /// One item for a tooltip: its row and full path.
@@ -1374,6 +1528,9 @@ pub fn run() {
             duplicates,
             cancel_duplicates,
             confirm_duplicates,
+            extra_copies,
+            review_copies,
+            delete_copies,
             children,
             reveal
         ])

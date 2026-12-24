@@ -163,6 +163,8 @@ export interface ReviewItem {
   /** The Cleanup Rule's id. */
   rule: string;
   warnings: string[];
+  /** For a duplicate: a copy that stays. */
+  stays: string | null;
 }
 export interface Review {
   count: number;
@@ -319,6 +321,11 @@ export function formatAgo(unixSeconds: number, now = Date.now()): string {
 export interface DupFile {
   row: Row;
   path: string;
+  risk: Risk;
+  /** Why it isn't simply safe to delete. */
+  why: string | null;
+  /** When it last changed (Unix seconds), if known. */
+  modified: number | null;
 }
 export interface DupGroup {
   /** Its place in the full list, for `confirmDuplicates`. */
@@ -343,5 +350,13 @@ export const duplicates = () => invoke<Duplicates | null>("duplicates");
 export const cancelDuplicates = () => invoke<void>("cancel_duplicates");
 /** Compares every byte of one group; returns the whole list again. */
 export const confirmDuplicates = (index: number) => invoke<Duplicates>("confirm_duplicates", { index });
+/** Which copy of each group stays. */
+export type Keep = "outside-downloads" | "oldest" | "newest" | "shortest-path";
+/** The copies in the listed groups that a keep rule would delete (never ones that need care). */
+export const extraCopies = (keep: Keep) => invoke<number[]>("extra_copies", { keep });
+/** Exactly what deleting these copies would move. */
+export const reviewCopies = (ids: number[], limit: number) => invoke<Review>("review_copies", { ids, limit });
+/** Moves copies to the Recycle Bin, each compared byte for byte with one that stays first. */
+export const deleteCopies = (ids: number[], keep: number[]) => invoke<Deleted>("delete_copies", { ids, keep });
 export const onDupesProgress = (f: (p: { done: number; total: number }) => void): Promise<UnlistenFn> =>
   listen<{ done: number; total: number }>("dupes-progress", (e) => f(e.payload));

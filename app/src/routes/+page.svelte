@@ -15,7 +15,7 @@
   import { GROUPS } from "$lib/treemap";
   import { tick } from "svelte";
   import * as api from "$lib/api";
-  import { formatBytes, formatCount, formatDuration, sizeOf, type Drive, type Listing, type PreviewRow, type Row, type ScanSummary, type SizeMode, type Described, type TypeFilter, type CleanupGroup, type Deleted, type Changes, type SavedScan, formatAgo } from "$lib/api";
+  import { formatBytes, formatCount, formatDuration, sizeOf, type Drive, type Listing, type PreviewRow, type Row, type ScanSummary, type SizeMode, type Described, type TypeFilter, type CleanupGroup, type Deleted, type Review, type Changes, type SavedScan, formatAgo } from "$lib/api";
 
   type Phase = "start" | "scanning" | "results";
 
@@ -74,10 +74,16 @@
   let saveNote = $state("");
 
   /** What the Review screen is showing, if it is open. */
-  let reviewing = $state<{ picks: Picks; keep: number[] } | null>(null);
+  let reviewing = $state<{ load: (limit: number) => Promise<Review>; remove: () => Promise<Deleted> } | null>(null);
   function openReview(picks: Picks) {
     if (!current) return;
-    reviewing = { picks, keep: [current.folder.id, selected ?? current.folder.id] };
+    const keep = [current.folder.id, selected ?? current.folder.id];
+    reviewing = { load: (limit) => api.review(picks, limit), remove: () => api.deletePicked(picks, keep) };
+  }
+  function openCopiesReview(ids: number[]) {
+    if (!current) return;
+    const keep = [current.folder.id, selected ?? current.folder.id];
+    reviewing = { load: (limit) => api.reviewCopies(ids, limit), remove: () => api.deleteCopies(ids, keep) };
   }
   /** Items went to the Recycle Bin: the scan was updated without them, with new ids. */
   async function afterDelete(d: Deleted) {
@@ -603,6 +609,7 @@
             version={summary}
             onselect={selectAnywhere}
             onreveal={(id) => api.reveal(id).catch((e) => (error = String(e)))}
+            onreview={openCopiesReview}
             tabs={sideTabs}
           />
         {:else}
@@ -645,8 +652,8 @@
 
   {#if reviewing}
     <ReviewDialog
-      picks={reviewing.picks}
-      keep={reviewing.keep}
+      load={reviewing.load}
+      remove={reviewing.remove}
       ondeleted={afterDelete}
       onclose={() => (reviewing = null)}
     />

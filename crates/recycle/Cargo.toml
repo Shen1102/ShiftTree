@@ -11,6 +11,9 @@ shifttree-core.workspace = true
 rules.workspace = true
 scan-walk.workspace = true
 
+[dev-dependencies]
+dupes.workspace = true
+
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101"
 features = [

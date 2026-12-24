@@ -171,7 +171,7 @@
                   <button class="item" title={item.path} onclick={() => onselect(item.row.id)}>
                     <span class="iname">{item.row.name}</span>
                     <span class="isize">{formatBytes(item.row.onDisk)}</span>
-                    <span class="iwhere">{folderOf(item.path, item.row.name)}{#if item.modified} · changed {formatAgo(item.modified)}{/if}</span>
+                    <span class="iwhere">{folderOf(item.path, item.row.name)}{item.modified ? ` · changed ${formatAgo(item.modified)}` : ""}</span>
                     {#if item.risk !== g.risk}
                       <span class="iwarn"><span class="badge {item.risk}">{RISK[item.risk]}</span> {item.warnings.join("; ")}</span>
                     {/if}

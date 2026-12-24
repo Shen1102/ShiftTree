@@ -44,7 +44,11 @@ _Avoid_: Apparent size, file size
 
 **Duplicates**:
 Separate files with the same content. They are **Probable** when their size and a fingerprint of their start, middle and end match, and **Same** once every byte has been compared. Hardlinks are one file, so never Duplicates of each other.
-_Avoid_: Copies, clones
+_Avoid_: Clones
+
+**Keep Rule**:
+Which one of a set of Duplicates stays (outside Downloads, oldest, newest or shortest path) when the others are ticked for a Safe Delete. It never ticks one that a project, package or program may need where it is.
+_Avoid_: Preference, filter
 
 **Hardlink**:
 One of several names for the same file. The file's size is credited once, to its alphabetically first path within the Scan; the other names are shown but add nothing to their folders.

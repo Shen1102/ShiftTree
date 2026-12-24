@@ -273,3 +273,33 @@ fn the_drive_and_its_free_space_are_known() {
     assert_eq!(root.to_ascii_uppercase(), r"D:\");
     assert!(free > 0);
 }
+
+#[test]
+fn a_last_check_can_hold_an_item_back() {
+    let dir = sandbox("last-check");
+    write(&dir.join("goes.tmp"), 1000);
+    write(&dir.join("stays.tmp"), 1000);
+    let t = scan(&dir);
+    let stays = find(&t, "stays.tmp");
+    let r = recycle::move_if(
+        &t,
+        &[stays, find(&t, "goes.tmp")],
+        &protected(),
+        &WindowsBins,
+        &mut |id| {
+            if id == stays {
+                Err("the other copy is gone".into())
+            } else {
+                Ok(None)
+            }
+        },
+        &AtomicBool::new(false),
+        &mut |_, _| {},
+    );
+    assert_eq!(
+        r.results[0].1,
+        Outcome::Skipped("the other copy is gone".into())
+    );
+    assert!(matches!(r.results[1].1, Outcome::Moved { .. }));
+    assert!(dir.join("stays.tmp").exists() && !dir.join("goes.tmp").exists());
+}

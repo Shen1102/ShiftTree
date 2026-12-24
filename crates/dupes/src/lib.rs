@@ -10,8 +10,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+mod delete;
 mod known;
 
+pub use delete::{Judge, Keep, extra_copies, plan, remap, verify_copy};
 pub use known::Fingerprints;
 use rayon::prelude::*;
 use shifttree_core::{EntryId, EntryKind, SizeKind, Tree};
@@ -52,7 +54,7 @@ impl DupGroup {
 
 /// Files of at least `min_size` that share their size with another, grouped, biggest
 /// size first. Folders, empty files, Cloud Placeholders and the extra names of
-/// Hardlinks are left out.
+/// Hardlinks are left out, and so is what is already in the Recycle Bin.
 pub fn same_size(tree: &Tree, min_size: u64) -> Vec<Vec<EntryId>> {
     let mut by_size: HashMap<u64, Vec<EntryId>> = HashMap::new();
     for i in 0..tree.len() as u32 {
@@ -63,6 +65,7 @@ pub fn same_size(tree: &Tree, min_size: u64) -> Vec<Vec<EntryId>> {
             || size < min_size
             || tree.is_cloud_placeholder(e)
             || tree.hardlink_primary(e).is_some()
+            || in_recycle_bin(tree, e)
         {
             continue;
         }
@@ -72,6 +75,15 @@ pub fn same_size(tree: &Tree, min_size: u64) -> Vec<Vec<EntryId>> {
         by_size.into_iter().filter(|(_, v)| v.len() > 1).collect();
     groups.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
     groups.into_iter().map(|(_, v)| v).collect()
+}
+
+/// It is in the drive's Recycle Bin: no copy to count on, and none to delete.
+fn in_recycle_bin(tree: &Tree, e: EntryId) -> bool {
+    let mut top = e;
+    while let Some(p) = tree.parent(top).filter(|&p| p != tree.root()) {
+        top = p;
+    }
+    top != e && tree.name(top).eq_ignore_ascii_case("$Recycle.Bin")
 }
 
 /// Probable duplicates: same size and same fingerprint. Files that can't be read are
