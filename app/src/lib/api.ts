@@ -1,5 +1,6 @@
 // Typed wrappers over the Rust commands in src-tauri/src/lib.rs. The UI only renders these.
 import type { Picks } from "./picks";
+import type { Looked } from "./live";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -57,6 +58,10 @@ export interface Listing {
 }
 
 export interface ScanSummary {
+  /** Which results the ids are from; whatever deletes must say so. */
+  version: number;
+  /** Live updates can go on from here. */
+  canUpdate: boolean;
   rootId: number;
   path: string;
   entries: number;
@@ -107,6 +112,19 @@ export const ROW_LIMIT = 200;
 export const drives = () => invoke<Drive[]>("drives");
 /** `full`: read everything, even if only what changed since the current scan would do. */
 export const scan = (path: string, full = false) => invoke<ScanSummary>("scan", { path, full });
+/** Looks for changes since the results on screen, and gets new ones ready. */
+export const lookForChanges = () => invoke<Looked>("look_for_changes");
+export interface Shown {
+  summary: ScanSummary;
+  /** The folder in view, or the nearest above it that is still there. */
+  folder: number;
+  /** The new id of each one asked for (null: gone). */
+  keep: (number | null)[];
+}
+/** Swaps in what `lookForChanges` got ready; null if that can't be done now. */
+export const showChanges = (version: number, folder: number, keep: number[]) =>
+  invoke<Shown | null>("show_changes", { version, folder, keep });
+export const forgetChanges = () => invoke<void>("forget_changes");
 export const cancelScan = () => invoke<void>("cancel_scan");
 export const children = (id: number, by: SizeMode, limit = ROW_LIMIT) =>
   invoke<Listing>("children", { id, by, limit });
@@ -181,7 +199,8 @@ export interface Review {
   drives: { root: string; free: number }[];
 }
 /** Exactly what deleting these ticks would move; with `limit` 0 just the totals. */
-export const review = (picks: Picks, limit: number) => invoke<Review>("review", { picks, limit });
+export const review = (version: number, picks: Picks, limit: number) =>
+  invoke<Review>("review", { version, picks, limit });
 
 export interface DeletedItem {
   path: string;
@@ -191,6 +210,8 @@ export interface DeletedItem {
   size: number;
 }
 export interface Deleted {
+  /** The results without them, which `keep` is about. */
+  version: number;
   items: DeletedItem[];
   moved: number;
   movedCount: number;
@@ -200,7 +221,8 @@ export interface Deleted {
   keep: (number | null)[];
 }
 /** Moves the ticked items to the Recycle Bin, each checked again first. */
-export const deletePicked = (picks: Picks, keep: number[]) => invoke<Deleted>("delete_picked", { picks, keep });
+export const deletePicked = (version: number, picks: Picks, keep: number[]) =>
+  invoke<Deleted>("delete_picked", { version, picks, keep });
 export const cancelDelete = () => invoke<void>("cancel_delete");
 export const onDeleteProgress = (f: (p: { done: number; total: number }) => void): Promise<UnlistenFn> =>
   listen<{ done: number; total: number }>("delete-progress", (e) => f(e.payload));
@@ -358,14 +380,17 @@ export const findDuplicates = (minSize: number) => invoke<Duplicates>("find_dupl
 export const duplicates = () => invoke<Duplicates | null>("duplicates");
 export const cancelDuplicates = () => invoke<void>("cancel_duplicates");
 /** Compares every byte of one group; returns the whole list again. */
-export const confirmDuplicates = (index: number) => invoke<Duplicates>("confirm_duplicates", { index });
+export const confirmDuplicates = (version: number, index: number) =>
+  invoke<Duplicates>("confirm_duplicates", { version, index });
 /** Which copy of each group stays. */
 export type Keep = "outside-downloads" | "oldest" | "newest" | "shortest-path";
 /** The copies in the listed groups that a keep rule would delete (never ones that need care). */
-export const extraCopies = (keep: Keep) => invoke<number[]>("extra_copies", { keep });
+export const extraCopies = (version: number, keep: Keep) => invoke<number[]>("extra_copies", { version, keep });
 /** Exactly what deleting these copies would move. */
-export const reviewCopies = (ids: number[], limit: number) => invoke<Review>("review_copies", { ids, limit });
+export const reviewCopies = (version: number, ids: number[], limit: number) =>
+  invoke<Review>("review_copies", { version, ids, limit });
 /** Moves copies to the Recycle Bin, each compared byte for byte with one that stays first. */
-export const deleteCopies = (ids: number[], keep: number[]) => invoke<Deleted>("delete_copies", { ids, keep });
+export const deleteCopies = (version: number, ids: number[], keep: number[]) =>
+  invoke<Deleted>("delete_copies", { version, ids, keep });
 export const onDupesProgress = (f: (p: { done: number; total: number }) => void): Promise<UnlistenFn> =>
   listen<{ done: number; total: number }>("dupes-progress", (e) => f(e.payload));

@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use dupes::{DupGroup, Judge, Keep, extra_copies, plan, remap, same_size, verify_copy};
+use dupes::{DupGroup, Judge, Keep, carry, extra_copies, plan, remap, same_size, verify_copy};
 use rules::{Places, Protected, Risk};
 use shifttree_core::{EntryId, EntryKind, RawEntry, Tree, TreeBuilder};
 
@@ -179,6 +179,19 @@ fn groups_carry_over_to_the_scan_without_the_deleted_copies() {
     let left = remap(&groups, &map);
     assert_eq!(left.len(), 1, "a single file is no duplicate");
     assert_eq!(left[0].files, [id(&after, "b"), id(&after, "c")]);
+}
+
+#[test]
+fn groups_are_carried_to_a_later_scan_without_files_that_changed() {
+    let old = tree(&[("a", 1), ("b", 1), ("c", 1), ("x", 1), ("y", 1)]);
+    let groups = [group(&old, &["a", "b", "c"]), group(&old, &["x", "y"])];
+    // `b` was written to since, and `x` is gone.
+    let new = tree(&[("y", 1), ("new", 9), ("c", 1), ("b", 2), ("a", 1)]);
+    let left = carry(&groups, &old, &new);
+    assert_eq!(left.len(), 1);
+    let mut kept = [id(&new, "a"), id(&new, "c")];
+    kept.sort_unstable();
+    assert_eq!(left[0].files, kept);
 }
 
 fn sandbox(name: &str) -> PathBuf {

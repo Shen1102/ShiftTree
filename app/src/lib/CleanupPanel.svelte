@@ -3,25 +3,27 @@
   // first. Clicking a rule shows only its items in the treemap and list; clicking an
   // item selects it. Ticked rules and items go to the Review screen to be deleted.
   import { SvelteSet } from "svelte/reactivity";
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import * as api from "./api";
   import { formatAgo, formatBytes, formatCount, type Cleanup, type CleanupGroup, type Risk } from "./api";
   import { canTick, emptyPicks, isTicked, toggleItem, toggleRule, type Picks } from "./picks";
 
   interface Props {
     /** Changes whenever a new scan replaces the old one. */
-    version: unknown;
+    version: { version: number };
     /** The rule whose items are shown, if any. */
     rule: string | null;
     onfilter: (g: CleanupGroup | null) => void;
     onselect: (id: number) => void;
+    /** Whether anything is ticked, which ties the page to these ids. */
+    onticks: (any: boolean) => void;
     /** Opens the Review screen for what is ticked. */
     onreview: (picks: Picks) => void;
     /** The panel's tabs, shown in its header. */
     tabs: Snippet;
   }
 
-  let { version, rule, onfilter, onselect, onreview, tabs }: Props = $props();
+  let { version, rule, onfilter, onselect, onticks, onreview, tabs }: Props = $props();
 
   let picks = $state<Picks>(emptyPicks());
   let ticked = $state<{ count: number; size: number; drive: { root: string; free: number } | null }>({
@@ -30,6 +32,11 @@
     drive: null,
   });
   let tickRequest = 0;
+  const anyTicked = $derived(picks.rules.length > 0 || picks.add.length > 0);
+  $effect(() => {
+    onticks(anyTicked);
+    return () => onticks(false);
+  });
   $effect(() => {
     const p = $state.snapshot(picks);
     const mine = ++tickRequest;
@@ -38,11 +45,11 @@
       return;
     }
     api
-      .review(p, 0)
+      .review(untrack(() => version.version), p, 0)
       .then(
         (r) => mine === tickRequest && (ticked = { count: r.count, size: r.safe + r.caution, drive: r.drives[0] ?? null }),
       )
-      .catch((e) => (failed = String(e)));
+      .catch((e) => mine === tickRequest && (failed = String(e)));
   });
 
   let data = $state<Cleanup | null>(null);

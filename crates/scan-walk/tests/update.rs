@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use common::{run, temp_root, write};
 use scan_walk::collect::{Changed, collect};
-use scan_walk::update::{Position, UpdateError, Updated, apply, update};
+use scan_walk::update::{
+    Position, Refreshed, UpdateError, Updated, apply, refresh, refresh_from, update,
+};
 use scan_walk::{WalkOptions, walk};
 use shifttree_core::{EntryKind, RawEntry, SizeKind, Snapshot, Tree, TreeBuilder};
 
@@ -215,7 +217,11 @@ fn damaged_collections_are_refused() -> Res {
     write(&dir.path().join(r"new\a.bin"), 5000)?;
     let bytes = collect(dir.path(), &at, 0, &WalkOptions::default())?.to_bytes();
     assert!(Changed::from_bytes(&bytes).is_some_and(|c| c.len() == 2));
-    for n in 0..bytes.len() {
+    // It lists every file open on the drive, which after a big build are thousands: cut
+    // everywhere near both ends, and here and there between.
+    let len = bytes.len();
+    let near = |n: &usize| *n < 600 || len - n < 600 || n.is_multiple_of(len / 300 + 1);
+    for n in (0..len).filter(near) {
         assert!(Changed::from_bytes(&bytes[..n]).is_none(), "cut at {n}");
     }
     let mut longer = bytes.clone();
@@ -306,6 +312,111 @@ fn only_changed_folders_are_read_again() -> Res {
     let r = again(&old, root, &at)?;
     assert!((1..10).contains(&r.folders), "{}", r.folders);
     assert_same(&r.tree, root, "one folder")
+}
+
+/// Both kinds of refresh; they must agree on whether anything changed.
+fn refreshed(old: &Tree, root: &Path, at: &Position) -> Result<Refreshed, Box<dyn Error>> {
+    let opts = WalkOptions::default();
+    let halves = refresh_from(old, root, collect(root, at, usize::MAX, &opts)?, &opts)?;
+    let whole = refresh(old, root, at, &opts)?;
+    assert_eq!(
+        matches!(halves, Refreshed::Same(_)),
+        matches!(whole, Refreshed::Same(_)),
+        "the two halves disagree"
+    );
+    Ok(whole)
+}
+
+#[test]
+fn a_refresh_says_when_everything_is_still_the_same() -> Res {
+    let dir = temp_root()?;
+    let root = dir.path();
+    write(&root.join(r"in\held.bin"), 30_000)?;
+    write(&root.join(r"in\tiny.bin"), 20)?;
+    write(&root.join(r"deep\er\one.bin"), 9000)?;
+    fs::hard_link(root.join(r"deep\er\one.bin"), root.join(r"in\link.bin"))?;
+    settle(root);
+    // Written to and never closed, so it counts as changed each time.
+    let mut held = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(r"in\held.bin"))?;
+    std::io::Write::write_all(&mut held, &[1; 10])?;
+    settle(root);
+    let Some((at, old)) = start(root)? else {
+        return Ok(());
+    };
+    // Made and gone again.
+    write(&root.join(r"in\brief.bin"), 5000)?;
+    fs::remove_file(root.join(r"in\brief.bin"))?;
+    let Refreshed::Same(at) = refreshed(&old, root, &at)? else {
+        return Err("nothing changed".into());
+    };
+    // What comes later is still found from there.
+    write(&root.join(r"deep\later.bin"), 5000)?;
+    let Refreshed::Changed(r) = refreshed(&old, root, &at)? else {
+        return Err("a file was added".into());
+    };
+    assert_same(&r.tree, root, "added")
+}
+
+#[test]
+fn a_refresh_notices_every_kind_of_change() -> Res {
+    type Change = fn(&Path) -> std::io::Result<()>;
+    let kinds: &[(&str, Change)] = &[
+        ("grown", |r| fs::write(r.join(r"a\one.bin"), [5; 20_000])),
+        ("deleted", |r| fs::remove_file(r.join(r"a\one.bin"))),
+        ("renamed", |r| {
+            fs::rename(r.join(r"a\one.bin"), r.join(r"a\won.bin"))
+        }),
+        ("new folder", |r| fs::create_dir(r.join(r"a\new"))),
+        ("folder gone", |r| fs::remove_dir_all(r.join("b"))),
+        ("folders swapped", |r| {
+            fs::rename(r.join("a"), r.join("c"))?;
+            fs::rename(r.join("b"), r.join("a"))?;
+            fs::rename(r.join("c"), r.join("b"))
+        }),
+        // Same name, size and date, but now it is the other file's second name.
+        ("now a hardlink", |r| {
+            let (one, two) = (r.join(r"a\one.bin"), r.join(r"b\one.bin"));
+            fs::remove_file(&two)?;
+            fs::hard_link(one, two)
+        }),
+        ("no longer a hardlink", |r| {
+            let two = r.join(r"b\two.bin");
+            let made = fs::metadata(&two)?.modified()?;
+            let data = fs::read(&two)?;
+            fs::remove_file(&two)?;
+            fs::write(&two, data)?;
+            fs::File::options()
+                .write(true)
+                .open(&two)?
+                .set_modified(made)
+        }),
+    ];
+    for (what, change) in kinds {
+        let dir = temp_root()?;
+        let root = dir.path();
+        write(&root.join(r"a\one.bin"), 9000)?;
+        write(&root.join(r"b\one.bin"), 9000)?;
+        let made = fs::metadata(root.join(r"a\one.bin"))?.modified()?;
+        fs::File::options()
+            .write(true)
+            .open(root.join(r"b\one.bin"))?
+            .set_modified(made)?;
+        write(&root.join(r"a\two.bin"), 9000)?;
+        fs::hard_link(root.join(r"a\two.bin"), root.join(r"b\two.bin"))?;
+        settle(root);
+        let Some((at, old)) = start(root)? else {
+            return Ok(());
+        };
+        change(root)?;
+        settle(root);
+        let Refreshed::Changed(r) = refreshed(&old, root, &at)? else {
+            return Err(format!("{what}: not noticed").into());
+        };
+        assert_same(&r.tree, root, what)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -502,6 +613,9 @@ fn after_any_changes_it_matches_a_full_scan() -> Res {
             assert_same(&halves.tree, root, &format!("{when}, in halves"))?;
             let r = again(&old, root, &at)?;
             assert_same(&r.tree, root, &when)?;
+            if let Refreshed::Same(_) = refreshed(&old, root, &at)? {
+                assert_same(&old, root, &format!("{when}, said to be the same"))?;
+            }
             (old, at) = (r.tree, r.position);
         }
     }

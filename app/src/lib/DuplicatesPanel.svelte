@@ -3,7 +3,7 @@
   // first. Found by size and a quick fingerprint ("Probable"); "Check every byte"
   // makes a group exact. Ticked copies go to the Review screen to be deleted; one copy
   // of each file always stays.
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { Snippet } from "svelte";
   import * as api from "./api";
@@ -12,14 +12,16 @@
 
   interface Props {
     /** Changes whenever the scan changes; results are then cleared. */
-    version: unknown;
+    version: { version: number };
     onselect: (id: number) => void;
     onreveal: (id: number) => void;
+    /** Whether anything is ticked, which ties the page to these ids. */
+    onticks: (any: boolean) => void;
     /** Opens the Review screen for these copies. */
     onreview: (ids: number[]) => void;
     tabs: Snippet;
   }
-  let { version, onselect, onreveal, onreview, tabs }: Props = $props();
+  let { version, onselect, onreveal, onticks, onreview, tabs }: Props = $props();
 
   const SIZES = [
     { label: "1 MB", bytes: 1 << 20 },
@@ -49,14 +51,22 @@
 
   let ticked = $state<ReadonlySet<number>>(new Set());
   let tickNote = $state("");
+  const anyTicked = $derived(ticked.size > 0);
+  $effect(() => {
+    onticks(anyTicked);
+    return () => onticks(false);
+  });
   const total = $derived(
     (data?.groups ?? []).flatMap((g) => g.files).reduce((n, f) => n + (ticked.has(f.row.id) ? f.row.onDisk : 0), 0),
   );
 
   async function tickExtras() {
     tickNote = "";
+    const mine = version.version;
     try {
-      ticked = new Set(await api.extraCopies(keep));
+      const ids = await api.extraCopies(mine, keep);
+      if (mine !== version.version) return; // these ids are from before
+      ticked = new Set(ids);
       if (ticked.size === 0) tickNote = "Nothing to tick: a project or program may need each of these copies. Open a group to choose yourself.";
     } catch (e) {
       failed = String(e);
@@ -68,18 +78,24 @@
     ticked = next;
   }
 
+  let request = 0;
   // Show what was last found in this scan (the tab may have been switched away).
   $effect(() => {
     void version;
-    open.clear();
+    // The same groups stay open; their places in the list may change.
+    const wasOpen = untrack(() => new Set((data?.groups ?? []).filter((g) => open.has(g.index)).map((g) => g.files[0].path)));
     ticked = new Set(); // ids change with every scan and delete
     tickNote = "";
+    const mine = ++request;
     api
       .duplicates()
       .then((d) => {
-        if (!running) data = d;
+        if (mine !== request || running) return;
+        data = d;
+        open.clear();
+        for (const g of d?.groups ?? []) if (g.files.some((f) => wasOpen.has(f.path))) open.add(g.index);
       })
-      .catch(() => (data = null));
+      .catch(() => mine === request && (data = null));
   });
 
   onMount(() => {
@@ -107,7 +123,7 @@
     checking = index;
     const ids = new Set(data?.groups.find((g) => g.index === index)?.files.map((f) => f.row.id));
     try {
-      data = await api.confirmDuplicates(index);
+      data = await api.confirmDuplicates(version.version, index);
       ticked = stillTicked(data.groups, ticked);
       open.clear(); // the groups may have moved
       for (const g of data.groups) if (g.files.some((f) => ids.has(f.row.id))) open.add(g.index);

@@ -65,6 +65,14 @@ pub struct Updated {
     pub position: Position,
 }
 
+/// What [`refresh`] found.
+#[derive(Debug)]
+pub enum Refreshed {
+    /// The Tree still stands; go on from here next time.
+    Same(Position),
+    Changed(Box<Updated>),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
     #[error("the scan was cancelled")]
@@ -107,6 +115,35 @@ pub fn update(
     since: &Position,
     opts: &WalkOptions,
 ) -> Result<Updated, UpdateError> {
+    always(update_unless(old, root, since, opts, false)?)
+}
+
+/// Like [`update`], but makes no new Tree if it would be the same as `old` (a folder's
+/// "last changed" aside). Files that some program keeps open count as changed each time,
+/// so on a drive in use there is nearly always something to look at.
+pub fn refresh(
+    old: &Tree,
+    root: &Path,
+    since: &Position,
+    opts: &WalkOptions,
+) -> Result<Refreshed, UpdateError> {
+    update_unless(old, root, since, opts, true)
+}
+
+fn always(r: Refreshed) -> Result<Updated, UpdateError> {
+    match r {
+        Refreshed::Changed(u) => Ok(*u),
+        Refreshed::Same(_) => Err(full("no new results")),
+    }
+}
+
+fn update_unless(
+    old: &Tree,
+    root: &Path,
+    since: &Position,
+    opts: &WalkOptions,
+    same: bool,
+) -> Result<Refreshed, UpdateError> {
     let volume = Volume::open(root).map_err(full)?;
     let (now, root_path) = unbroken(&volume, root, since)?;
     let mut open = since.open.clone();
@@ -135,17 +172,21 @@ pub fn update(
         if opts.cancel.load(Ordering::Relaxed) {
             return Err(UpdateError::Cancelled);
         }
+        let position = Position {
+            mark: now,
+            root: since.root,
+            open,
+        };
+        if same && unchanged(old, root, &listings, &changes.fresh, opts) {
+            return Ok(Refreshed::Same(position));
+        }
         let r = merge(old, root, listings, &changes.fresh, None, opts)?;
-        Ok(Updated {
+        Ok(Refreshed::Changed(Box::new(Updated {
             tree: r.0.tree,
             skipped: r.0.skipped,
             folders: r.1,
-            position: Position {
-                mark: now,
-                root: since.root,
-                open,
-            },
-        })
+            position,
+        })))
     })
 }
 
@@ -158,6 +199,26 @@ pub fn apply(
     changed: Changed,
     opts: &WalkOptions,
 ) -> Result<Updated, UpdateError> {
+    always(apply_unless(old, root, changed, opts, false)?)
+}
+
+/// [`refresh`] for a Fast Scan, as [`apply`] is [`update`] for one.
+pub fn refresh_from(
+    old: &Tree,
+    root: &Path,
+    changed: Changed,
+    opts: &WalkOptions,
+) -> Result<Refreshed, UpdateError> {
+    apply_unless(old, root, changed, opts, true)
+}
+
+fn apply_unless(
+    old: &Tree,
+    root: &Path,
+    changed: Changed,
+    opts: &WalkOptions,
+    same: bool,
+) -> Result<Refreshed, UpdateError> {
     let paths: HashSet<PathBuf> = changed.folders.keys().cloned().collect();
     let (found, astray) = locate(old, root, &paths);
     // A changed folder the Tree does not have must be inside one that was read again (it
@@ -205,7 +266,7 @@ pub fn apply(
         }
     }
     let pool = crate::pool(root, opts).map_err(full)?;
-    let listings = found
+    let listings: Vec<Listing> = found
         .into_iter()
         .filter(|f| f.2)
         .filter_map(|(id, path, _)| {
@@ -214,13 +275,71 @@ pub fn apply(
             Some((id, path, Some(Ok(items))))
         })
         .collect();
+    if same && unchanged(old, root, &listings, &changed.fresh, opts) {
+        return Ok(Refreshed::Same(changed.until));
+    }
     let (r, folders) =
         pool.install(|| merge(old, root, listings, &changed.fresh, Some(given), opts))?;
-    Ok(Updated {
+    Ok(Refreshed::Changed(Box::new(Updated {
         tree: r.tree,
         skipped: r.skipped,
         folders,
         position: changed.until,
+    })))
+}
+
+/// Whether the listings say what `old` says already. When unsure, no.
+fn unchanged(
+    old: &Tree,
+    root: &Path,
+    listings: &[Listing],
+    fresh: &HashSet<FileId>,
+    opts: &WalkOptions,
+) -> bool {
+    let state = State::new(root, opts, TreeBuilder::new("", 0), 1);
+    let identity = |i: &Listed| {
+        (!i.is_dir)
+            .then(|| crate::hardlink_identity(state.fs, i.file_id))
+            .flatten()
+    };
+    // Whoever has another name in the Tree, or gets one now: all its folders are listed.
+    let mut linked: HashSet<u64> = old.hardlink_identities().collect();
+    let mut seen = HashSet::new();
+    for item in listings.iter().filter_map(|l| l.2.as_ref()?.as_ref().ok()) {
+        for id in item.iter().filter_map(identity) {
+            if !seen.insert(id) {
+                linked.insert(id);
+            }
+        }
+    }
+    listings.iter().all(|(folder, _, listing)| {
+        let items = match listing {
+            Some(Ok(items)) if !old.is_unreadable(*folder) => items,
+            Some(Err(_)) => return old.is_unreadable(*folder),
+            _ => return false,
+        };
+        let mut before: HashMap<OsString, EntryId> = old
+            .children(*folder)
+            .filter(|&c| *folder != old.root() || old.name(c) != shifttree_core::UNKNOWN)
+            .map(|c| (old.os_name(c), c))
+            .collect();
+        items.iter().all(|item| {
+            let Some(was) = before.remove(&item.name) else {
+                return false;
+            };
+            if item.is_dir || old.kind(was) == EntryKind::Folder {
+                return item.is_dir
+                    && old.kind(was) == EntryKind::Folder
+                    && item.file_id.is_some_and(|id| !fresh.contains(&id));
+            }
+            let cloud = crate::classify(false, item.attributes, item.reparse_tag).1;
+            let sized = old.hardlink_primary(was).unwrap_or(was);
+            old.is_cloud_placeholder(was) == cloud
+                && old.size(sized, SizeKind::Logical) == item.logical
+                && (cloud || old.size(sized, SizeKind::OnDisk) == state.on_disk(item))
+                && old.modified(was).unwrap_or(0) == item.modified
+                && old.hardlink_identity(was) == identity(item).filter(|id| linked.contains(id))
+        }) && before.is_empty()
     })
 }
 

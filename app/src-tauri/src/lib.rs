@@ -2,12 +2,13 @@
 //! these return (docs/adr/0002).
 
 mod drives;
+mod live;
 mod saved;
 mod view;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
@@ -26,6 +27,15 @@ use tauri_plugin_opener::OpenerExt;
 #[derive(Default)]
 struct AppState {
     tree: Mutex<Option<Arc<Tree>>>,
+    /// Goes up whenever `tree` is replaced. Ids are only good for one Tree, so whatever
+    /// deletes says which one its ids are from ([`tree_at`]).
+    version: AtomicU32,
+    /// The next Tree, made by a Live Update and not shown yet.
+    next: Mutex<Option<live::Next>>,
+    /// How many deletes and duplicate searches are running ([`live::Busy`]).
+    busy: AtomicUsize,
+    /// The cancel switch of a Live Update.
+    live_cancel: Mutex<Option<Arc<AtomicBool>>>,
     cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// Held for the length of each Fast Scan, so a second one waits rather than
     /// asking UAC again.
@@ -55,6 +65,7 @@ struct AppState {
 }
 
 /// What an Instant Rescan of the current Tree needs (docs/adr/0010).
+#[derive(Clone)]
 struct Walked {
     path: String,
     since: Position,
@@ -183,6 +194,10 @@ struct Progress {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanSummary {
+    /// Which Tree the ids are from (`AppState::version`).
+    version: u32,
+    /// What changes from now on can be found, for a Live Update.
+    can_update: bool,
     root_id: u32,
     path: String,
     entries: usize,
@@ -236,6 +251,9 @@ async fn scan(
     let cancel = Arc::new(AtomicBool::new(false));
     if let Some(previous) = lock(&state.cancel).replace(cancel.clone()) {
         previous.store(true, Ordering::Relaxed);
+    }
+    if let Some(live) = lock(&state.live_cancel).as_ref() {
+        live.store(true, Ordering::Relaxed);
     }
     let started = Instant::now();
     // Each Scan picks up edits to rules.toml.
@@ -293,14 +311,10 @@ async fn scan(
         let mut note = None;
         if let Some((walked, tree)) = last {
             let updated = if walked.fast {
-                with_admin(&exe, &admin, &declined, &cancel, |s| {
-                    s.changes(&root, &walked.since, tree.len() / 20, &cancel)
-                })
-                .map_err(|e| match e {
-                    ScanError::Cancelled => UpdateError::Cancelled,
-                    e => UpdateError::NeedsFullScan(e.to_string()),
-                })
-                .and_then(|changed| instant_rescan(&tree, &root, &walked, &cancel, Some(changed)))
+                let state = app.state::<AppState>();
+                changes_from_admin(&state, &exe, &root, &walked, &tree, &cancel, true).and_then(
+                    |changed| instant_rescan(&tree, &root, &walked, &cancel, Some(changed)),
+                )
             } else {
                 instant_rescan(&tree, &root, &walked, &cancel, None)
             };
@@ -323,7 +337,7 @@ async fn scan(
             // It reads the disk itself, where the latest changes may not have arrived yet:
             // the next Instant Rescan looks at those again.
             let since = Position::earlier(&root, FAST_OVERLAP_SECONDS);
-            let r = with_admin(&exe, &admin, &declined, &cancel, |s| {
+            let r = with_admin(&exe, &admin, &declined, &cancel, true, |s| {
                 s.scan(&root, Mode::Fast, 0, 0, &cancel, progress)
             });
             match r {
@@ -361,47 +375,12 @@ async fn scan(
         Err(e) => return Err(format!("The scan stopped unexpectedly: {e}")),
     };
     let result = ran.result;
-    let t = result.tree;
-    let root = t.root();
-    let drive = drives::is_drive_root(&path)
-        .then(|| {
-            let letter = path.get(..2)?.to_ascii_uppercase();
-            drives::list().into_iter().find(|d| {
-                d.path
-                    .get(..2)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(&letter))
-            })
-        })
-        .flatten();
-    let summary = ScanSummary {
-        root_id: root.index(),
-        path,
-        entries: t.len(),
-        files: t.file_count(root),
-        on_disk: t.size(root, SizeKind::OnDisk),
-        logical: t.size(root, SizeKind::Logical),
-        skipped: result
-            .skipped
-            .iter()
-            .take(MAX_SKIPPED_SHOWN)
-            .map(|s| SkippedFolder {
-                path: s.path.display().to_string(),
-                reason: s.reason.clone(),
-            })
-            .collect(),
-        incomplete: t.is_incomplete(root),
-        drive_total: drive.as_ref().map(|d| d.total),
-        drive_free: drive.as_ref().map(|d| d.free),
-        skipped_total: result.skipped_total as usize,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        mode: ran.mode,
-        changed_folders: ran.folders,
-        note: ran.note,
-        damaged_records: result.damaged_records,
-        saved_at: None,
-    };
-    let t = Arc::new(t);
-    *lock(&state.tree) = Some(t.clone());
+    let mut summary = summary_of(&path, &result, ran.mode, started);
+    summary.changed_folders = ran.folders;
+    summary.note = ran.note;
+    summary.can_update = ran.since.is_some();
+    let t = Arc::new(result.tree);
+    summary.version = set_tree(&state, t.clone());
     *lock(&state.walked) = ran.since.map(|since| Walked {
         path: scanned,
         since,
@@ -423,6 +402,69 @@ async fn scan(
         }
     }
     Ok(summary)
+}
+
+/// What the page shows about a Scan as a whole.
+fn summary_of(path: &str, result: &Outcome, mode: &'static str, started: Instant) -> ScanSummary {
+    let t = &result.tree;
+    let root = t.root();
+    let drive = drives::is_drive_root(path)
+        .then(|| {
+            let letter = path.get(..2)?.to_ascii_uppercase();
+            drives::list().into_iter().find(|d| {
+                d.path
+                    .get(..2)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&letter))
+            })
+        })
+        .flatten();
+    ScanSummary {
+        version: 0,
+        can_update: false,
+        root_id: root.index(),
+        path: path.to_owned(),
+        entries: t.len(),
+        files: t.file_count(root),
+        on_disk: t.size(root, SizeKind::OnDisk),
+        logical: t.size(root, SizeKind::Logical),
+        skipped: result
+            .skipped
+            .iter()
+            .take(MAX_SKIPPED_SHOWN)
+            .map(|s| SkippedFolder {
+                path: s.path.display().to_string(),
+                reason: s.reason.clone(),
+            })
+            .collect(),
+        incomplete: t.is_incomplete(root),
+        drive_total: drive.as_ref().map(|d| d.total),
+        drive_free: drive.as_ref().map(|d| d.free),
+        skipped_total: result.skipped_total as usize,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        mode,
+        changed_folders: 0,
+        note: None,
+        damaged_records: result.damaged_records,
+        saved_at: None,
+    }
+}
+
+/// Puts `tree` in place of the current one; the result is its version.
+fn set_tree(state: &AppState, tree: Arc<Tree>) -> u32 {
+    *lock(&state.next) = None;
+    let mut current = lock(&state.tree);
+    *current = Some(tree);
+    state.version.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// The current Tree, if it is still the one the page has ids of.
+fn tree_at(state: &AppState, version: u32) -> Result<Arc<Tree>, String> {
+    let tree = lock(&state.tree);
+    if state.version.load(Ordering::SeqCst) != version {
+        return Err("The results were just updated; please choose again".into());
+    }
+    tree.clone()
+        .ok_or_else(|| "Nothing has been scanned yet".into())
 }
 
 /// How a Scan went.
@@ -456,6 +498,15 @@ fn instant_rescan(
         Some(changed) => scan_walk::update::apply(tree, root, changed, &opts)?,
         None => scan_walk::update::update(tree, root, &walked.since, &opts)?,
     };
+    Ok(finish_rescan(u, root, walked))
+}
+
+/// Adds what only the app knows: earlier Unreadable Folders, and the drive's used space.
+fn finish_rescan(
+    u: scan_walk::update::Updated,
+    root: &std::path::Path,
+    walked: &Walked,
+) -> (Outcome, Position, usize) {
     let mut t = u.tree;
     let fresh = u.skipped.into_iter().map(|s| SkippedItem {
         path: s.path,
@@ -484,7 +535,28 @@ fn instant_rescan(
         skipped_total: unreadable as u64,
         damaged_records: 0,
     };
-    Ok((outcome, u.position, u.folders))
+    (outcome, u.position, u.folders)
+}
+
+/// Asks the admin Scanner what changed since `tree` was made by a Fast Scan. With
+/// `may_start`, one is started if there is none, which asks for admin rights.
+fn changes_from_admin(
+    state: &AppState,
+    exe: &std::path::Path,
+    root: &std::path::Path,
+    walked: &Walked,
+    tree: &Tree,
+    cancel: &AtomicBool,
+    may_start: bool,
+) -> Result<Changed, UpdateError> {
+    let (admin, declined) = (&state.admin, &state.admin_declined);
+    with_admin(exe, admin, declined, cancel, may_start, |s| {
+        s.changes(root, &walked.since, tree.len() / 20, cancel)
+    })
+    .map_err(|e| match e {
+        ScanError::Cancelled => UpdateError::Cancelled,
+        e => UpdateError::NeedsFullScan(e.to_string()),
+    })
 }
 
 /// Whether a Scan was saved, for a quiet line on the page.
@@ -628,7 +700,9 @@ async fn open_saved(
         .map_err(|e| format!("That saved scan can't be opened: {e}"))?;
     let t = snap.tree;
     let root = t.root();
-    let summary = ScanSummary {
+    let mut summary = ScanSummary {
+        version: 0,
+        can_update: false,
         root_id: root.index(),
         path: if drives::is_drive_root(&format!("{path}\\")) {
             format!("{path}\\")
@@ -652,7 +726,7 @@ async fn open_saved(
         saved_at: Some(snap.taken_at),
     };
     *lock(&state.walked) = None;
-    *lock(&state.tree) = Some(Arc::new(t));
+    summary.version = set_tree(&state, Arc::new(t));
     Ok(summary)
 }
 
@@ -690,12 +764,14 @@ fn set_data_folder(state: State<'_, AppState>, path: Option<String>) -> Result<D
 /// How far before a Fast Scan the next Instant Rescan starts reading the change journal.
 const FAST_OVERLAP_SECONDS: u64 = 120;
 
-/// Asks something of the admin Scanner, started (one UAC prompt) on first use.
+/// Asks something of the admin Scanner, started (one UAC prompt) on first use if
+/// `may_start`.
 fn with_admin<T>(
     exe: &std::path::Path,
     admin: &Mutex<Option<Scanner>>,
     declined: &AtomicBool,
     cancel: &AtomicBool,
+    may_start: bool,
     ask: impl FnOnce(&mut Scanner) -> Result<T, ScanError>,
 ) -> Result<T, ScanError> {
     let mut slot = lock(admin);
@@ -706,6 +782,11 @@ fn with_admin<T>(
         *slot = None;
     }
     if slot.is_none() {
+        if !may_start {
+            return Err(ScanError::Failed(
+                "the admin Scanner is no longer running".into(),
+            ));
+        }
         if declined.load(Ordering::Relaxed) {
             return Err(ScanError::ElevationDeclined);
         }
@@ -1081,10 +1162,11 @@ struct Review {
 #[tauri::command]
 async fn review(
     state: State<'_, AppState>,
+    version: u32,
     picks: PicksArg,
     limit: usize,
 ) -> Result<Review, String> {
-    let tree = current_tree(&state)?;
+    let tree = tree_at(&state, version)?;
     let found = suggestions_for(&state, &tree);
     let picks = rules::Picks {
         rules: picks.rules,
@@ -1166,6 +1248,8 @@ struct DriveAfter {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Deleted {
+    /// The Tree without them (`AppState::version`), which `keep` is about.
+    version: u32,
     items: Vec<DeletedItem>,
     moved: u64,
     moved_count: usize,
@@ -1188,10 +1272,12 @@ struct DeleteProgress {
 async fn delete_picked(
     app: AppHandle,
     state: State<'_, AppState>,
+    version: u32,
     picks: PicksArg,
     keep: Vec<u32>,
 ) -> Result<Deleted, String> {
-    let tree = current_tree(&state)?;
+    let _busy = live::Busy::new(&state);
+    let tree = tree_at(&state, version)?;
     let found = suggestions_for(&state, &tree);
     let picks = rules::Picks {
         rules: picks.rules,
@@ -1279,9 +1365,11 @@ async fn move_to_bin(
                 *k = Arc::downgrade(&after);
             }
             *current = Some(after);
+            state.version.fetch_add(1, Ordering::SeqCst);
         }
     }
     Ok(Deleted {
+        version: state.version.load(Ordering::SeqCst),
         items: report
             .results
             .iter()
@@ -1423,6 +1511,7 @@ async fn find_duplicates(
     state: State<'_, AppState>,
     min_size: u64,
 ) -> Result<Duplicates, String> {
+    let _busy = live::Busy::new(&state);
     let tree = current_tree(&state)?;
     let cancel = Arc::new(AtomicBool::new(false));
     if let Some(previous) = lock(&state.dupes_cancel).replace(cancel.clone()) {
@@ -1479,7 +1568,11 @@ fn found_in(state: &AppState, tree: &Arc<Tree>) -> Result<Vec<dupes::DupGroup>, 
 
 /// The copies in the listed groups that a keep rule would delete, for ticking.
 #[tauri::command]
-async fn extra_copies(state: State<'_, AppState>, keep: String) -> Result<Vec<u32>, String> {
+async fn extra_copies(
+    state: State<'_, AppState>,
+    version: u32,
+    keep: String,
+) -> Result<Vec<u32>, String> {
     let keep = match keep.as_str() {
         "outside-downloads" => dupes::Keep::OutsideDownloads,
         "oldest" => dupes::Keep::Oldest,
@@ -1487,7 +1580,7 @@ async fn extra_copies(state: State<'_, AppState>, keep: String) -> Result<Vec<u3
         "shortest-path" => dupes::Keep::ShortestPath,
         _ => return Err(format!("unknown keep rule {keep}")),
     };
-    let tree = current_tree(&state)?;
+    let tree = tree_at(&state, version)?;
     let groups = found_in(&state, &tree)?;
     let rules = rules_of(&state);
     let mut judge = dupes::Judge::new(&tree, &rules.protected);
@@ -1503,10 +1596,11 @@ async fn extra_copies(state: State<'_, AppState>, keep: String) -> Result<Vec<u3
 #[tauri::command]
 async fn review_copies(
     state: State<'_, AppState>,
+    version: u32,
     ids: Vec<u32>,
     limit: usize,
 ) -> Result<Review, String> {
-    let tree = current_tree(&state)?;
+    let tree = tree_at(&state, version)?;
     let mut plan = copies_plan(&state, &tree, &ids)?;
     plan.sort_by_key(|(e, _)| std::cmp::Reverse(tree.size(*e, SizeKind::OnDisk)));
     let rules = rules_of(&state);
@@ -1557,10 +1651,12 @@ async fn review_copies(
 async fn delete_copies(
     app: AppHandle,
     state: State<'_, AppState>,
+    version: u32,
     ids: Vec<u32>,
     keep: Vec<u32>,
 ) -> Result<Deleted, String> {
-    let tree = current_tree(&state)?;
+    let _busy = live::Busy::new(&state);
+    let tree = tree_at(&state, version)?;
     let plan = copies_plan(&state, &tree, &ids)?;
     let ids = plan.iter().map(|(e, _)| *e).collect();
     let kept = plan
@@ -1592,9 +1688,11 @@ fn cancel_duplicates(state: State<'_, AppState>) {
 #[tauri::command]
 async fn confirm_duplicates(
     state: State<'_, AppState>,
+    version: u32,
     index: usize,
 ) -> Result<Duplicates, String> {
-    let tree = current_tree(&state)?;
+    let _busy = live::Busy::new(&state);
+    let tree = tree_at(&state, version)?;
     let group = found_in(&state, &tree)?
         .get(index)
         .cloned()
@@ -1617,6 +1715,40 @@ async fn confirm_duplicates(
     let groups = groups.clone();
     drop(slot);
     Ok(duplicates_view(&state, &tree, &groups, false))
+}
+
+/// Looks for changes since the results on screen were made (Live Update).
+#[tauri::command]
+async fn look_for_changes(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<live::Looked, String> {
+    if window.is_minimized().unwrap_or(false) {
+        return Ok(live::Looked::Later);
+    }
+    tauri::async_runtime::spawn_blocking(move || live::look(&app.state::<AppState>(), scanner_exe))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Puts what `look_for_changes` found on screen; null if that can't be done now.
+/// `version` is that of the results on screen, `folder` the one in view, and `keep` other
+/// ids the page holds on to.
+#[tauri::command]
+async fn show_changes(
+    state: State<'_, AppState>,
+    version: u32,
+    folder: u32,
+    keep: Vec<u32>,
+) -> Result<Option<live::Shown>, String> {
+    Ok(live::show(&state, version, folder, &keep))
+}
+
+/// Drops what `look_for_changes` found.
+#[tauri::command]
+async fn forget_changes(state: State<'_, AppState>) -> Result<(), String> {
+    *lock(&state.next) = None;
+    Ok(())
 }
 
 /// One item for a tooltip: its row and full path.
@@ -1740,6 +1872,9 @@ pub fn run() {
             drives,
             scan,
             cancel_scan,
+            look_for_changes,
+            show_changes,
+            forget_changes,
             locate,
             treemap,
             sunburst,

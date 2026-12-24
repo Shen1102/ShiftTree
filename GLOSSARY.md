@@ -20,6 +20,10 @@ _Avoid_: MFT mode, admin scan
 A rescan that reads only the folders that changed since the last Scan; the result is the same as scanning everything again.
 _Avoid_: refresh, incremental scan
 
+**Live Update**:
+An Instant Rescan that the app does by itself while results are on screen, if switched on.
+_Avoid_: watching, auto-refresh, real-time
+
 **Walk Scan**:
 A Scan that enumerates folders through the normal file APIs; works without admin and on any file system.
 _Avoid_: Slow scan, fallback scan

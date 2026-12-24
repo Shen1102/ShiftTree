@@ -217,6 +217,16 @@ impl<'a> State<'a> {
         })
     }
 
+    /// The Size on Disk an item gets in the Tree.
+    fn on_disk(&self, item: &Listed) -> u64 {
+        match self.resident_check {
+            _ if item.is_dir => 0,
+            _ if item.settled => item.on_disk,
+            Some(cluster) if !item.on_disk.is_multiple_of(cluster) => 0,
+            _ => item.on_disk,
+        }
+    }
+
     fn visit<'s>(&'s self, s: &rayon::Scope<'s>, dir: PathBuf, key: u64, bucket: Bucket) {
         if !self.cancel.load(Ordering::Relaxed) {
             let listing = match &self.given {
@@ -290,12 +300,7 @@ impl<'a> State<'a> {
                     EntryKind::File
                 },
                 logical: if item.is_dir { 0 } else { item.logical },
-                on_disk: match self.resident_check {
-                    _ if item.is_dir => 0,
-                    _ if item.settled => item.on_disk,
-                    Some(cluster) if item.on_disk % cluster != 0 => 0,
-                    _ => item.on_disk,
-                },
+                on_disk: self.on_disk(&item),
                 cloud_placeholder: cloud,
                 hardlink: if item.is_dir {
                     None

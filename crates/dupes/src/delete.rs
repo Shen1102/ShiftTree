@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rules::{Protected, Risk, Verdict};
-use shifttree_core::{EntryId, EntryKind, Remap, Tree};
+use shifttree_core::{EntryId, EntryKind, Follow, Remap, SizeKind, Tree};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_SHARE_READ, GetFileInformationByHandle,
@@ -169,6 +169,33 @@ pub fn remap(groups: &[DupGroup], map: &Remap) -> Vec<DupGroup> {
         .iter()
         .map(|g| DupGroup {
             files: g.files.iter().filter_map(|&e| map.get(e)).collect(),
+            ..*g
+        })
+        .filter(|g| g.files.len() > 1)
+        .collect();
+    sort_groups(&mut out);
+    out
+}
+
+/// The groups in a later Tree of the same place, less the files that are gone or have
+/// changed since.
+pub fn carry(groups: &[DupGroup], old: &Tree, new: &Tree) -> Vec<DupGroup> {
+    let mut follow = Follow::new(old, new);
+    let mut out: Vec<DupGroup> = groups
+        .iter()
+        .map(|g| DupGroup {
+            files: g
+                .files
+                .iter()
+                .filter_map(|&was| follow.find(was).map(|now| (was, now)))
+                .filter(|&(was, now)| {
+                    new.size(now, SizeKind::Logical) == g.size
+                        && new.modified(now) == old.modified(was)
+                        && !new.is_cloud_placeholder(now)
+                        && new.hardlink_primary(now).is_none()
+                })
+                .map(|(_, now)| now)
+                .collect(),
             ..*g
         })
         .filter(|g| g.files.len() > 1)

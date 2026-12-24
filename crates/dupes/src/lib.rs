@@ -13,7 +13,7 @@ use std::sync::mpsc;
 mod delete;
 mod known;
 
-pub use delete::{Judge, Keep, extra_copies, plan, remap, verify_copy};
+pub use delete::{Judge, Keep, carry, extra_copies, plan, remap, verify_copy};
 pub use known::Fingerprints;
 use rayon::prelude::*;
 use shifttree_core::{EntryId, EntryKind, SizeKind, Tree};

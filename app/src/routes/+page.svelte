@@ -14,6 +14,7 @@
   import ChangesNotice from "$lib/ChangesNotice.svelte";
   import DuplicatesPanel from "$lib/DuplicatesPanel.svelte";
   import type { Picks } from "$lib/picks";
+  import { pace, START } from "$lib/live";
   import { GROUPS } from "$lib/treemap";
   import { tick } from "svelte";
   import * as api from "$lib/api";
@@ -81,14 +82,92 @@
   /** What the Review screen is showing, if it is open. */
   let reviewing = $state<{ load: (limit: number) => Promise<Review>; remove: () => Promise<Deleted> } | null>(null);
   function openReview(picks: Picks) {
-    if (!current) return;
+    if (!current || !summary) return;
+    const { version } = summary;
     const keep = [current.folder.id, selected ?? current.folder.id];
-    reviewing = { load: (limit) => api.review(picks, limit), remove: () => api.deletePicked(picks, keep) };
+    reviewing = { load: (limit) => api.review(version, picks, limit), remove: () => api.deletePicked(version, picks, keep) };
   }
   function openCopiesReview(ids: number[]) {
-    if (!current) return;
+    if (!current || !summary) return;
+    const { version } = summary;
     const keep = [current.folder.id, selected ?? current.folder.id];
-    reviewing = { load: (limit) => api.reviewCopies(ids, limit), remove: () => api.deleteCopies(ids, keep) };
+    reviewing = {
+      load: (limit) => api.reviewCopies(version, ids, limit),
+      remove: () => api.deleteCopies(version, ids, keep),
+    };
+  }
+
+  // Live updates: off unless asked for (remembered).
+  let live = $state(localStorage.getItem("live") === "1");
+  $effect(() => localStorage.setItem("live", live ? "1" : "0"));
+  /** Why they stopped; a rescan or the button starts them again. */
+  let liveNote = $state("");
+  let liveAt = $state("");
+  let ticks = $state(false);
+  /** New ids are on their way: a click now would be about the old ones. */
+  let swapping = $state(false);
+  const updating = $derived(live && phase === "results" && !!summary?.canUpdate && !liveNote);
+  $effect(() => {
+    if (!updating) return;
+    let on = true;
+    let p = START;
+    const look = async () => {
+      // Ticks and the Review screen are about the ids on screen.
+      if (!ticks && !reviewing) {
+        const started = performance.now();
+        try {
+          const found = await api.lookForChanges();
+          p = pace(p, found, performance.now() - started);
+          if (found.state === "ready") {
+            if (on && !ticks && !reviewing) await showChanges();
+            else await api.forgetChanges();
+          }
+          if (on && found.state !== "failed") liveAt = new Date().toLocaleTimeString();
+        } catch (e) {
+          p = pace(p, { state: "failed", reason: String(e) }, performance.now() - started);
+        }
+        if (on && p.stopped) liveNote = p.stopped;
+      }
+      if (on) timer = setTimeout(look, p.wait);
+    };
+    let timer = setTimeout(look, p.wait);
+    return () => {
+      on = false;
+      clearTimeout(timer);
+    };
+  });
+
+  /** Swaps in the new results: same folder, selection and open folders, under their new ids. */
+  async function showChanges() {
+    if (!current || !summary) return;
+    swapping = true;
+    try {
+      const opened = [...expanded.keys()];
+      const chosen = selected;
+      const s = await api.showChanges(summary.version, current.folder.id, chosen == null ? opened : [chosen, ...opened]);
+      if (!s) return;
+      const keep = [...s.keep];
+      const nowSelected = chosen == null ? null : (keep.shift() ?? null);
+      const by = mode;
+      const [folder, rule, ...lists] = await Promise.all([
+        api.children(s.folder, by),
+        ruleFilter ? api.cleanup().then((c) => c.groups.find((g) => g.rule === ruleFilter?.rule) ?? null) : null,
+        ...keep.filter((id) => id != null).map((id) => api.children(id, by)),
+      ]);
+      // How the results were made, and how long that took, stays as it was.
+      const { mode: how, elapsedMs, note, changedFolders, savedAt } = summary;
+      summary = { ...s.summary, mode: how, elapsedMs, note, changedFolders, savedAt };
+      if (changes) changes = { ...changes, after: s.summary.onDisk };
+      current = folder;
+      selected = nowSelected;
+      ruleFilter = rule;
+      expanded.clear();
+      for (const l of lists) expanded.set(l.folder.id, l);
+    } catch (e) {
+      error = String(e);
+    } finally {
+      swapping = false;
+    }
   }
   /** Items went to the Recycle Bin: the scan was updated without them, with new ids. */
   async function afterDelete(d: Deleted) {
@@ -101,6 +180,7 @@
       const free = d.drives.find((x) => summary?.path.toUpperCase().startsWith(x.root.toUpperCase()));
       summary = {
         ...summary,
+        version: d.version,
         onDisk: root.row.onDisk,
         logical: root.row.logical,
         files: root.row.files,
@@ -114,6 +194,7 @@
   }
   $effect(() => {
     const [f, folder, by] = [filter, current?.folder.id, mode];
+    void summary;
     if (!f || folder == null) {
       filtered = null;
       return;
@@ -164,6 +245,7 @@
   /** Selects an item anywhere in the scan: zooms out to the top first if it is not
    * under the current folder (unless a filter's flat list is shown). */
   async function selectAnywhere(id: number) {
+    if (swapping) return;
     selected = id;
     if (!current || !summary) return;
     if (!filter && !ruleFilter) {
@@ -183,6 +265,7 @@
 
   /** Selects an item and shows its row in the list, opening the folders above it. */
   async function selectEntry(id: number) {
+    if (swapping) return;
     selected = id;
     await showSelected();
   }
@@ -238,6 +321,8 @@
     changes = null;
     saveNote = "";
     exportNote = "";
+    liveNote = "";
+    liveAt = "";
     phase = "scanning";
     try {
       summary = await api.scan(path, full);
@@ -306,13 +391,16 @@
   }
 
   async function toggle(row: Row) {
+    if (swapping) return;
+    const before = summary?.version;
     if (expanded.has(row.id)) {
       expanded.delete(row.id);
       return;
     }
     loading.add(row.id);
     try {
-      expanded.set(row.id, await api.children(row.id, mode));
+      const listing = await api.children(row.id, mode);
+      if (summary?.version === before && !swapping) expanded.set(row.id, listing);
     } catch (e) {
       error = String(e);
     } finally {
@@ -321,8 +409,12 @@
   }
 
   async function zoomTo(id: number) {
+    if (swapping) return;
+    const before = summary?.version;
     try {
-      current = await api.children(id, mode);
+      const listing = await api.children(id, mode);
+      if (summary?.version !== before || swapping) return;
+      current = listing;
       expanded.clear();
       await showSelected();
     } catch (e) {
@@ -331,7 +423,7 @@
   }
 
   async function setMode(m: SizeMode) {
-    if (m === mode || !current) return;
+    if (m === mode || !current || swapping) return;
     mode = m;
     // Reload what is on screen so rows re-sort by the chosen size.
     const ids = [...expanded.keys()];
@@ -498,6 +590,24 @@
         Types
       </button>
       <button class="secondary" disabled={exporting} title="Save this folder's sizes as a CSV or JSON file" onclick={exportCurrent}>{exporting ? "Exporting…" : "Export…"}</button>
+      <button
+        class="ghost maptoggle"
+        class:on={live && summary.canUpdate && !liveNote}
+        aria-pressed={live}
+        disabled={!summary.canUpdate}
+        title={!summary.canUpdate
+          ? "These results can't update by themselves; Rescan first (NTFS drives only)"
+          : live
+            ? `Changes show up by themselves${liveAt ? `; last checked ${liveAt}` : ""}. Waits while items are ticked`
+            : "Keep these results up to date by themselves"}
+        onclick={() => {
+          live = liveNote ? true : !live;
+          liveNote = "";
+        }}
+      >
+        <svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v2.8h-2.8" /></svg>
+        Live
+      </button>
       <button class="secondary" onclick={() => startScan(summary!.path)}>Rescan</button>
     </header>
 
@@ -521,6 +631,9 @@
     {/if}
     {#if saveNote}
       <div class="notice">{saveNote}</div>
+    {/if}
+    {#if live && liveNote}
+      <div class="notice">Live updates stopped: {liveNote}. Rescan to go on from there.</div>
     {/if}
     {#if exportNote}
       <div class="notice">
@@ -649,6 +762,7 @@
             version={summary}
             onselect={selectAnywhere}
             onreveal={(id) => api.reveal(id).catch((e) => (error = String(e)))}
+            onticks={(any) => (ticks = any)}
             onreview={openCopiesReview}
             tabs={sideTabs}
           />
@@ -658,6 +772,7 @@
             rule={ruleFilter?.rule ?? null}
             onfilter={pickRule}
             onselect={selectAnywhere}
+            onticks={(any) => (ticks = any)}
             onreview={openReview}
             tabs={sideTabs}
           />

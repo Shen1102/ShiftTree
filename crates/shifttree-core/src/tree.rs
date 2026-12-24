@@ -785,6 +785,16 @@ impl Tree {
         self.link_ids.iter().map(|&(_, id)| id)
     }
 
+    /// Its [`RawEntry::hardlink`], if the file has several names in this Tree.
+    pub fn hardlink_identity(&self, id: EntryId) -> Option<u64> {
+        let primary = self.hardlink_primary(id).unwrap_or(id).0;
+        let i = self
+            .link_ids
+            .binary_search_by_key(&primary, |&(p, _)| p)
+            .ok()?;
+        Some(self.link_ids[i].1)
+    }
+
     pub fn file_count(&self, id: EntryId) -> u64 {
         self.files[id.0 as usize]
     }
