@@ -11,9 +11,11 @@ use std::path::PathBuf;
 use scan_walk::{PreviewRow, RowKind};
 
 /// Bumped when the messages change; the app refuses a Scanner that says otherwise.
-pub const VERSION: u16 = 3;
-/// Largest payload for any message except `Done`.
+pub const VERSION: u16 = 4;
+/// Largest payload for any message except `Done` and those about changes.
 const MAX_SMALL: u64 = 1 << 20;
+/// Largest message about what changed, in either direction.
+const MAX_CHANGES: u64 = 1 << 30;
 /// Largest `Done` payload (the Snapshot inside it).
 const MAX_DONE: u64 = 16 << 30;
 /// Most rows in a `Preview`: 128 folders, the loose files and "Other".
@@ -37,6 +39,13 @@ pub enum Request {
         mode: Mode,
         threads: u32,
         preview_ms: u32,
+    },
+    /// What changed in `path` since a Scan (`scan_walk::collect`). `since` is a
+    /// `Position` as bytes; more than `most` changed folders are not worth sending.
+    Changes {
+        path: PathBuf,
+        since: Vec<u8>,
+        most: u64,
     },
     Cancel,
 }
@@ -73,6 +82,10 @@ pub enum Event {
         damaged_records: u64,
         snapshot: Vec<u8>,
     },
+    /// The answer to `Request::Changes`: a `Changed` as bytes.
+    Changes {
+        changed: Vec<u8>,
+    },
     Failed {
         cancelled: bool,
         message: String,
@@ -93,11 +106,13 @@ pub enum ProtocolError {
 
 const SCAN: u8 = 1;
 const CANCEL: u8 = 2;
+const CHANGES: u8 = 3;
 const HELLO: u8 = 1;
 const PROGRESS: u8 = 2;
 const DONE: u8 = 3;
 const FAILED: u8 = 4;
 const PREVIEW: u8 = 5;
+const CHANGED: u8 = 6;
 
 pub fn write_request(w: &mut impl Write, r: &Request) -> io::Result<()> {
     let mut p = Vec::new();
@@ -117,13 +132,23 @@ pub fn write_request(w: &mut impl Write, r: &Request) -> io::Result<()> {
             p.extend_from_slice(&preview_ms.to_le_bytes());
             SCAN
         }
+        Request::Changes { path, since, most } => {
+            put_path(&mut p, path);
+            p.extend_from_slice(&most.to_le_bytes());
+            p.extend_from_slice(since);
+            CHANGES
+        }
         Request::Cancel => CANCEL,
     };
     frame(w, kind, &p)
 }
 
 pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
-    let (kind, payload) = read_frame(r, |k| matches!(k, SCAN | CANCEL).then_some(MAX_SMALL))?;
+    let (kind, payload) = read_frame(r, |k| match k {
+        SCAN | CANCEL => Some(MAX_SMALL),
+        CHANGES => Some(MAX_CHANGES),
+        _ => None,
+    })?;
     let mut c = Cursor(&payload);
     let req = match kind {
         SCAN => {
@@ -140,6 +165,11 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtocolError> {
                 preview_ms: c.u32()?,
             }
         }
+        CHANGES => Request::Changes {
+            path: c.path()?,
+            most: c.u64()?,
+            since: c.rest().to_vec(),
+        },
         _ => Request::Cancel,
     };
     c.end()?;
@@ -196,6 +226,10 @@ pub fn write_event(w: &mut impl Write, e: &Event) -> io::Result<()> {
             p.extend_from_slice(snapshot);
             DONE
         }
+        Event::Changes { changed } => {
+            p.extend_from_slice(changed);
+            CHANGED
+        }
         Event::Failed { cancelled, message } => {
             p.push(u8::from(*cancelled));
             put_str(&mut p, message);
@@ -209,6 +243,7 @@ pub fn read_event(r: &mut impl Read) -> Result<Event, ProtocolError> {
     let (kind, payload) = read_frame(r, |k| match k {
         HELLO | PROGRESS | FAILED | PREVIEW => Some(MAX_SMALL),
         DONE => Some(MAX_DONE),
+        CHANGED => Some(MAX_CHANGES),
         _ => None,
     })?;
     let mut c = Cursor(&payload);
@@ -262,6 +297,9 @@ pub fn read_event(r: &mut impl Read) -> Result<Event, ProtocolError> {
                 snapshot,
             }
         }
+        CHANGED => Event::Changes {
+            changed: c.rest().to_vec(),
+        },
         _ => Event::Failed {
             cancelled: c.flag()?,
             message: c.string()?,

@@ -288,7 +288,9 @@ fn build_tree(
             logical,
             on_disk,
             cloud_placeholder: cloud,
-            hardlink: (!is_dir && names[link.file as usize] > 1).then_some(file.record),
+            hardlink: (!is_dir && names[link.file as usize] > 1)
+                // The same identity folder listings give, so Instant Rescan can match them.
+                .then(|| file.reference().to_u64()),
             modified: scan_walk::sys::unix_seconds(file.times.modified).unwrap_or(0),
         };
         let check_size = !is_dir

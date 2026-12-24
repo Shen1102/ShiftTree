@@ -40,6 +40,11 @@ fn every_request_survives_the_trip() -> Result<(), ProtocolError> {
             threads: 12,
             preview_ms: 0,
         },
+        Request::Changes {
+            path: PathBuf::from(r"C:\"),
+            since: vec![1, 2, 3],
+            most: 200_000,
+        },
         Request::Cancel,
     ];
     for r in requests {
@@ -76,6 +81,9 @@ fn every_event_survives_the_trip() -> Result<(), ProtocolError> {
             skipped_total: 3,
             damaged_records: 2,
             snapshot: vec![1, 2, 3, 4, 5],
+        },
+        Event::Changes {
+            changed: vec![9, 8, 7],
         },
         Event::Failed {
             cancelled: true,

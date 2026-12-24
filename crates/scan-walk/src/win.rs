@@ -34,6 +34,56 @@ impl Drop for Handle {
     }
 }
 
+/// Folders opened with FILE_FLAG_BACKUP_SEMANTICS then skip the permission check.
+pub(crate) fn enable_backup_privilege() -> std::io::Result<()> {
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo handle needs no closing; `token` is a valid out-pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = Handle(token);
+    let mut wanted = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Attributes: SE_PRIVILEGE_ENABLED,
+            ..Default::default()
+        }],
+    };
+    // SAFETY: a constant NUL-terminated name and a valid out-pointer.
+    if unsafe {
+        LookupPrivilegeValueW(
+            std::ptr::null(),
+            SE_BACKUP_NAME,
+            &mut wanted.Privileges[0].Luid,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `wanted` holds the one privilege it says; the old state is not asked for.
+    let (ok, err) = unsafe {
+        let ok = AdjustTokenPrivileges(
+            token.0,
+            0,
+            &wanted,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        (ok, GetLastError())
+    };
+    // It also succeeds when the process does not hold the privilege; only the code tells.
+    if ok == 0 || err != 0 {
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    Ok(())
+}
+
 pub(crate) fn list(dir: &Path) -> Result<Vec<Listed>, ListError> {
     let mut wide = verbatim(dir).map_err(ListError::Io)?;
     wide.push(0);
@@ -382,6 +432,7 @@ fn parse(bytes: &[u8], out: &mut Vec<Listed>) -> std::io::Result<()> {
                     LastWriteTime
                 )))
                 .unwrap_or(0),
+                settled: false,
             });
         }
         if next == 0 {

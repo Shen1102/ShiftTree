@@ -1,4 +1,5 @@
-//! The app's side: start the Scanner, send it one Scan, receive the Tree.
+//! The app's side: start the Scanner, send it one Scan, receive the Tree. Or ask it only
+//! for what changed since.
 
 use std::os::windows::io::IntoRawHandle;
 use std::os::windows::process::CommandExt;
@@ -6,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use scan_walk::collect::Changed;
+use scan_walk::update::Position;
 use shifttree_core::{Snapshot, Tree};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{GetProcessId, TerminateProcess, WaitForSingleObject};
@@ -121,7 +124,7 @@ impl Scanner {
         threads: u32,
         preview_ms: u32,
         cancel: &AtomicBool,
-        mut on_update: impl FnMut(Update),
+        on_update: impl FnMut(Update),
     ) -> Result<Outcome, ScanError> {
         let request = Request::Scan {
             path: PathBuf::from(path),
@@ -129,7 +132,55 @@ impl Scanner {
             threads,
             preview_ms,
         };
-        protocol::write_request(&mut self.conn.commands, &request)
+        match self.ask(&request, cancel, on_update)? {
+            Event::Done {
+                skipped,
+                skipped_total,
+                damaged_records,
+                snapshot,
+            } => {
+                let snap = Snapshot::read_from(&mut snapshot.as_slice())
+                    .map_err(|e| ScanError::BadResult(e.to_string()))?;
+                Ok(Outcome {
+                    tree: snap.tree,
+                    skipped,
+                    skipped_total,
+                    damaged_records,
+                })
+            }
+            _ => Err(ScanError::BadResult("not the answer to a scan".into())),
+        }
+    }
+
+    /// What changed in `path` since a Scan, for `scan_walk::update::apply`. Fails if there
+    /// are more than `most` changed folders, or anything else calls for a full Scan.
+    pub fn changes(
+        &mut self,
+        path: &Path,
+        since: &Position,
+        most: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Changed, ScanError> {
+        let request = Request::Changes {
+            path: PathBuf::from(path),
+            since: since.to_bytes(),
+            most: most as u64,
+        };
+        match self.ask(&request, cancel, |_| {})? {
+            Event::Changes { changed } => Changed::from_bytes(&changed)
+                .ok_or_else(|| ScanError::BadResult("damaged list of changes".into())),
+            _ => Err(ScanError::BadResult("not the answer about changes".into())),
+        }
+    }
+
+    /// Sends one request and returns the event that ends it.
+    fn ask(
+        &mut self,
+        request: &Request,
+        cancel: &AtomicBool,
+        mut on_update: impl FnMut(Update),
+    ) -> Result<Event, ScanError> {
+        protocol::write_request(&mut self.conn.commands, request)
             .map_err(|_| ScanError::ScannerStopped)?;
 
         let done = AtomicBool::new(false);
@@ -149,7 +200,7 @@ fn receive(
     events: &mut crate::pipe::PipeEnd,
     on_update: &mut impl FnMut(Update),
     cancel_sent: &AtomicBool,
-) -> Result<Outcome, ScanError> {
+) -> Result<Event, ScanError> {
     loop {
         match protocol::read_event(events) {
             Ok(Event::Progress {
@@ -162,21 +213,7 @@ fn receive(
                 total,
             })),
             Ok(Event::Preview { rows }) => on_update(Update::Preview(rows)),
-            Ok(Event::Done {
-                skipped,
-                skipped_total,
-                damaged_records,
-                snapshot,
-            }) => {
-                let snap = Snapshot::read_from(&mut snapshot.as_slice())
-                    .map_err(|e| ScanError::BadResult(e.to_string()))?;
-                return Ok(Outcome {
-                    tree: snap.tree,
-                    skipped,
-                    skipped_total,
-                    damaged_records,
-                });
-            }
+            Ok(end @ (Event::Done { .. } | Event::Changes { .. })) => return Ok(end),
             Ok(Event::Failed {
                 cancelled: true, ..
             }) => return Err(ScanError::Cancelled),

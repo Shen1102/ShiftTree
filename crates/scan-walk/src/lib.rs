@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use shifttree_core::{EntryKind, RawEntry, Tree, TreeBuilder, TreeError};
 
 #[cfg(windows)]
+pub mod collect;
+#[cfg(windows)]
 mod journal;
 mod preview;
 #[cfg(windows)]
@@ -79,6 +81,8 @@ pub(crate) struct Listed {
     pub file_id: Option<(u64, u64)>,
     /// Last written, in Unix seconds; 0 when not known.
     pub modified: u32,
+    /// The sizes are known to be right as they are (carried over from an earlier Scan).
+    pub settled: bool,
 }
 
 const ROOT_KEY: u64 = 0;
@@ -119,6 +123,12 @@ pub mod sys {
     /// before 2106 (what a Tree keeps).
     pub fn unix_seconds(filetime: u64) -> Option<u32> {
         crate::unix_seconds(filetime)
+    }
+
+    /// Lets this process (which must have admin rights) read folders that are closed even
+    /// to admins, as a Fast Scan does.
+    pub fn read_closed_folders() -> std::io::Result<()> {
+        crate::win::enable_backup_privilege()
     }
 
     /// The exact names in a folder (names that are not valid Unicode included).
@@ -167,6 +177,11 @@ struct State<'a> {
     cancel: &'a AtomicBool,
     progress: &'a AtomicU64,
     preview: Option<&'a LivePreview>,
+    /// Folders already listed by someone who could (the admin Scanner), by full path.
+    /// If there are any, no others are read here.
+    given: Option<Mutex<HashMap<PathBuf, Vec<Listed>>>>,
+    /// A folder was wanted that is not in `given`.
+    not_given: AtomicBool,
 }
 
 impl<'a> State<'a> {
@@ -186,6 +201,8 @@ impl<'a> State<'a> {
             cancel: &opts.cancel,
             progress: &opts.progress,
             preview: opts.preview.as_deref(),
+            given: None,
+            not_given: AtomicBool::new(false),
         }
     }
 
@@ -202,7 +219,14 @@ impl<'a> State<'a> {
 
     fn visit<'s>(&'s self, s: &rayon::Scope<'s>, dir: PathBuf, key: u64, bucket: Bucket) {
         if !self.cancel.load(Ordering::Relaxed) {
-            match list(&dir) {
+            let listing = match &self.given {
+                None => list(&dir),
+                Some(given) => lock(given).remove(&dir).ok_or_else(|| {
+                    self.not_given.store(true, Ordering::Relaxed);
+                    std::io::ErrorKind::NotFound.into()
+                }),
+            };
+            match listing {
                 Ok(items) => self.add_listing(s, dir, key, items, Some(bucket), &HashMap::new()),
                 Err(reason) => {
                     lock(&self.builder).mark_unreadable(key);
@@ -268,6 +292,7 @@ impl<'a> State<'a> {
                 logical: if item.is_dir { 0 } else { item.logical },
                 on_disk: match self.resident_check {
                     _ if item.is_dir => 0,
+                    _ if item.settled => item.on_disk,
                     Some(cluster) if item.on_disk % cluster != 0 => 0,
                     _ => item.on_disk,
                 },
@@ -415,6 +440,9 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+/// Any of these means a file's contents are not here.
+const CLOUD_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
 /// Reparse tags with this bit "point somewhere else" (junctions, symlinks, mounted volumes).
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
@@ -429,11 +457,7 @@ pub(crate) fn classify(is_dir: bool, attributes: u32, reparse_tag: u32) -> (bool
             && reparse_tag & REPARSE_TAG_NAME_SURROGATE != 0;
         return (!is_link, false);
     }
-    let cloud = attributes
-        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-            | FILE_ATTRIBUTE_OFFLINE)
-        != 0;
+    let cloud = attributes & CLOUD_ATTRIBUTES != 0;
     (false, cloud)
 }
 
@@ -480,6 +504,7 @@ fn list_portable(dir: &Path) -> std::io::Result<Vec<Listed>> {
                 .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
                 .and_then(|d| u32::try_from(d.as_secs()).ok())
                 .unwrap_or(0),
+            settled: false,
         });
     }
     Ok(out)

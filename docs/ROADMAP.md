@@ -16,7 +16,7 @@ From [research/feature-adoption.md](research/feature-adoption.md) Phase 0: long 
 
 ## v1.x
 - ◐ Duplicate finder by content (size → partial hash → full hash), hardlink-aware: finding, checking and deleting copies done; replacing copies with hardlinks still to do
-- ◐ Instant Rescan from the USN journal: after a Walk Scan, Rescan reads only the folders that changed ([ADR 0010](adr/0010-instant-rescan-from-the-change-journal.md)). Still to do: the same after a Fast Scan, and updating by itself while the window is open
+- ◐ Instant Rescan from the USN journal: Rescan reads only the folders that changed, after a Walk Scan or a Fast Scan ([ADR 0010](adr/0010-instant-rescan-from-the-change-journal.md)). Still to do: updating by itself while the window is open
 - ✅ Sunburst view: chosen in the ⋯ menu instead of the treemap; up to 8 rings, folders coloured by the File Type that fills most of them, names along the arcs, animated opening, a click on the centre goes up
 - ✅ CSV / JSON export (Export… in the app for the folder in view, items of 1 MB and up) and `shifttree-cli` (Walk Scans; lists the biggest items, exports everything or from a size up; exit code 3 when some folders could not be read)
 - Network-share tuning, ReFS / exFAT polish

@@ -1,7 +1,7 @@
 //! The Scanner: runs Scans for the app and sends back each Tree.
 //!
-//! Started by the app as `shifttree-scan --pipe <name>`; it obeys only Scan and
-//! Cancel, serves one Scan after another, and exits when the app goes away.
+//! Started by the app as `shifttree-scan --pipe <name>`; it obeys only Scan,
+//! Changes and Cancel, serves one request after another, and exits when the app goes away.
 
 fn main() {
     #[cfg(windows)]
@@ -15,13 +15,15 @@ fn main() {
 
 #[cfg(windows)]
 mod scanner {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use scan_ntfs::{FastError, FastOptions, fast_scan};
+    use scan_ntfs::{FastError, FastOptions, fast_scan, is_elevated};
+    use scan_walk::collect::collect;
+    use scan_walk::update::{Position, UpdateError};
     use scan_walk::{LivePreview, WalkError, WalkOptions, walk};
     use shifttree_core::{Snapshot, Tree};
     use shifttree_scan::pipe::{self, PipeEnd};
@@ -36,6 +38,15 @@ mod scanner {
         mode: Mode,
         threads: u32,
         preview_ms: u32,
+    }
+
+    enum Task {
+        Scan(Job),
+        Changes {
+            path: PathBuf,
+            since: Vec<u8>,
+            most: u64,
+        },
     }
 
     /// Most folder rows in a preview; the rest go in "Other".
@@ -79,14 +90,17 @@ mod scanner {
         // loop, Cancel stops the Scan in progress, and a closed pipe (the app has gone)
         // stops everything.
         let cancel = Arc::new(AtomicBool::new(false));
-        let (jobs, next_job) = mpsc::channel::<Job>();
+        let (jobs, next_job) = mpsc::channel::<Task>();
         std::thread::spawn({
             let cancel = cancel.clone();
             move || read_commands(commands, &cancel, &jobs)
         });
         while let Ok(job) = next_job.recv() {
             cancel.store(false, Ordering::Relaxed);
-            let event = scan(job, &cancel, &mut events);
+            let event = match job {
+                Task::Scan(job) => scan(job, &cancel, &mut events),
+                Task::Changes { path, since, most } => changes(&path, &since, most, &cancel),
+            };
             if protocol::write_event(&mut events, &event).is_err() {
                 break;
             }
@@ -94,7 +108,7 @@ mod scanner {
         0
     }
 
-    fn read_commands(mut commands: PipeEnd, cancel: &AtomicBool, jobs: &mpsc::Sender<Job>) {
+    fn read_commands(mut commands: PipeEnd, cancel: &AtomicBool, jobs: &mpsc::Sender<Task>) {
         loop {
             match protocol::read_request(&mut commands) {
                 Ok(Request::Scan {
@@ -104,14 +118,19 @@ mod scanner {
                     preview_ms,
                 }) => {
                     if jobs
-                        .send(Job {
+                        .send(Task::Scan(Job {
                             path,
                             mode,
                             threads,
                             preview_ms,
-                        })
+                        }))
                         .is_err()
                     {
+                        return;
+                    }
+                }
+                Ok(Request::Changes { path, since, most }) => {
+                    if jobs.send(Task::Changes { path, since, most }).is_err() {
                         return;
                     }
                 }
@@ -121,6 +140,42 @@ mod scanner {
                     return; // dropping `jobs` ends the main loop
                 }
             }
+        }
+    }
+
+    /// The Scanner's half of an Instant Rescan after a Fast Scan (docs/adr/0010).
+    fn changes(path: &Path, since: &[u8], most: u64, cancel: &Arc<AtomicBool>) -> Event {
+        let failed = |message: String| Event::Failed {
+            cancelled: false,
+            message,
+        };
+        let Some(since) = Position::from_bytes(since) else {
+            return failed("Damaged request".into());
+        };
+        // Without this, folders the Fast Scan saw into might stay closed.
+        if is_elevated()
+            && let Err(e) = scan_walk::sys::read_closed_folders()
+        {
+            return failed(format!("Can't read every folder: {e}"));
+        }
+        let opts = WalkOptions {
+            cancel: cancel.clone(),
+            ..Default::default()
+        };
+        // A panic must end this request, not the Scanner.
+        let most = usize::try_from(most).unwrap_or(usize::MAX);
+        let work = std::thread::scope(|s| {
+            s.spawn(|| collect(path, &since, most, &opts).map(|c| c.to_bytes()))
+                .join()
+        });
+        match work {
+            Ok(Ok(changed)) => Event::Changes { changed },
+            Ok(Err(UpdateError::Cancelled)) => Event::Failed {
+                cancelled: true,
+                message: "Scan cancelled".into(),
+            },
+            Ok(Err(e)) => failed(e.to_string()),
+            Err(_) => failed("The scanner hit an internal error".into()),
         }
     }
 

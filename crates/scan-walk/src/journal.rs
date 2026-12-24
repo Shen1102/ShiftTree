@@ -3,7 +3,7 @@
 //! Without admin rights Windows leaves the names out of the records, which is fine:
 //! the file IDs are enough to open each folder and ask where it is now.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Error, ErrorKind, Result};
 use std::os::windows::ffi::OsStringExt;
@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ExtendedFileIdType, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_128, FILE_ID_DESCRIPTOR,
-    FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileIdInfo, FindClose, FindFirstFileNameW, FindNextFileNameW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, OpenFileById,
+    CreateFileW, ExtendedFileIdType, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_ID_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileIdInfo, FileStandardInfo, FindClose,
+    FindFirstFileNameW, FindNextFileNameW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    OPEN_EXISTING, OpenFileById,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -33,6 +34,7 @@ const REASON_SECURITY_CHANGE: u32 = 0x0000_0800;
 const REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
 const REASON_HARD_LINK_CHANGE: u32 = 0x0001_0000;
 const REASON_REPARSE_POINT_CHANGE: u32 = 0x0010_0000;
+const REASON_CLOSE: u32 = 0x8000_0000;
 
 /// A point in a Volume's change journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,9 @@ pub(crate) struct Mark {
     pub journal: u64,
     pub next: i64,
 }
+
+/// Files that something has changed and not closed yet, with the folder each is in.
+pub(crate) type Open = HashMap<FileId, FileId>;
 
 /// What changed on a whole Volume.
 #[derive(Debug, Default)]
@@ -138,10 +143,65 @@ impl Volume {
         Ok((mark, out[1] as i64))
     }
 
-    /// Everything that changed from `since` up to `until`. Windows reports an error if
-    /// the journal no longer reaches back to `since`, or was made anew.
-    pub fn changes(&self, since: Mark, until: Mark) -> Result<Changes> {
+    /// Everything that changed from `since` up to `until`. NTFS notes each kind of change
+    /// to a file only once until everyone has closed it, so the files in `open` (those open
+    /// at `since`) count as changed: more may have been written to them without a word.
+    /// `open` is then brought up to `until`. Windows reports an error if the journal no
+    /// longer reaches back to `since`, or was made anew.
+    pub fn changes(&self, since: Mark, until: Mark, open: &mut Open) -> Result<Changes> {
         let mut all = Changes::default();
+        all.parents.extend(open.values());
+        all.files.extend(open.keys());
+        self.read(since, until, |records| {
+            each(records, |r| {
+                // Later ones are for the next time, in both.
+                if (u64_at(r, 40)? as i64) < until.next {
+                    note(r, &mut all)?;
+                    still_open(r, open)?;
+                }
+                Ok(())
+            })
+        })?;
+        Ok(all)
+    }
+
+    /// The files that were open for changes at `at`, as far back as the journal tells.
+    pub fn open_at(&self, oldest: i64, at: Mark) -> Result<Open> {
+        let mut open = Open::new();
+        self.changes(Mark { next: oldest, ..at }, at, &mut open)?;
+        Ok(open)
+    }
+
+    /// The position of the first change made at or after `time` (a FILETIME), or `now`.
+    pub fn mark_at(&self, time: u64, oldest: i64, now: Mark) -> Result<Mark> {
+        let mut first = None;
+        self.read(
+            Mark {
+                next: oldest,
+                ..now
+            },
+            now,
+            |records| {
+                each(records, |r| {
+                    if first.is_none() && u64_at(r, 48)? >= time {
+                        first = Some(u64_at(r, 40)? as i64);
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        Ok(Mark {
+            next: first.unwrap_or(now.next),
+            ..now
+        })
+    }
+
+    fn read(
+        &self,
+        since: Mark,
+        until: Mark,
+        mut take: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let mut at = since.next;
         let mut buf = vec![0u64; (1 << 20) / 8];
         while at < until.next {
@@ -158,17 +218,47 @@ impl Volume {
             let got = self.control(FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, &ask, &mut buf)?;
             let bytes = crate::win::as_bytes(&buf).get(..got).ok_or_else(bad)?;
             let next = u64_at(bytes, 0)? as i64;
-            parse(&bytes[8..], &mut all)?;
+            take(&bytes[8..])?;
             if next <= at {
                 break;
             }
             at = next;
         }
-        Ok(all)
+        Ok(())
     }
 
     /// Where the item with this ID is now; None if it is gone or may not be opened.
     pub fn path_of(&self, id: FileId) -> Result<Option<PathBuf>> {
+        let opened = self.open_id(id, 0);
+        match opened.and_then(|h| final_path(&h)) {
+            Ok(p) => Ok(Some(p)),
+            Err(e) => gone_or(e).map(|()| None),
+        }
+    }
+
+    /// (Logical Size, allocated bytes, number of names) of the file with this ID, as the
+    /// file itself has it; None if it can't be asked.
+    pub fn measure(&self, id: FileId) -> Option<(u64, u64, u32)> {
+        // The link itself, never what it points to (nor a download from the cloud).
+        let h = self.open_id(id, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: a valid handle and an out-buffer of the size given.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                h.0,
+                FileStandardInfo,
+                (&raw mut info).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        (ok != 0).then_some((
+            info.EndOfFile as u64,
+            info.AllocationSize as u64,
+            info.NumberOfLinks,
+        ))
+    }
+
+    fn open_id(&self, id: FileId, flags: u32) -> Result<Handle> {
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&id.0.to_le_bytes());
         bytes[8..].copy_from_slice(&id.1.to_le_bytes());
@@ -187,16 +277,13 @@ impl Volume {
                 0,
                 SHARE_ALL,
                 std::ptr::null(),
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | flags,
             )
         };
         if h == INVALID_HANDLE_VALUE {
-            return gone_or(Error::last_os_error()).map(|()| None);
+            return Err(Error::last_os_error());
         }
-        match final_path(&Handle(h)) {
-            Ok(p) => Ok(Some(p)),
-            Err(e) => gone_or(e).map(|()| None),
-        }
+        Ok(Handle(h))
     }
 }
 
@@ -220,8 +307,8 @@ fn gone_or(e: Error) -> Result<()> {
     }
 }
 
-/// Reads USN_RECORD_V3s, checking every offset and length.
-fn parse(mut bytes: &[u8], all: &mut Changes) -> Result<()> {
+/// Goes through USN_RECORD_V3s, checking every length; each has at least 76 bytes.
+fn each(mut bytes: &[u8], mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     while !bytes.is_empty() {
         let len = u32_at(bytes, 0)? as usize;
         let record = bytes.get(..len).filter(|r| r.len() >= 76).ok_or_else(bad)?;
@@ -229,24 +316,42 @@ fn parse(mut bytes: &[u8], all: &mut Changes) -> Result<()> {
         if u32_at(record, 4)? & 0xFFFF != 3 {
             return Err(bad());
         }
-        let id = (u64_at(record, 8)?, u64_at(record, 16)?);
-        let parent = (u64_at(record, 24)?, u64_at(record, 32)?);
-        let reason = u32_at(record, 56)?;
-        let attributes = u32_at(record, 68)?;
-        all.parents.insert(parent);
-        const FRESH: u32 = REASON_FILE_CREATE
-            | REASON_RENAME_NEW_NAME
-            | REASON_SECURITY_CHANGE
-            | REASON_REPARSE_POINT_CHANGE;
-        if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            if reason & FRESH != 0 {
-                all.fresh.insert(id);
-            }
-        } else {
-            all.files.insert(id);
-            if reason & REASON_HARD_LINK_CHANGE != 0 {
-                all.relinked.insert(id);
-            }
+        f(record)?;
+    }
+    Ok(())
+}
+
+/// Keeps `open` at the files whose latest record is not about being closed, with their folder.
+fn still_open(record: &[u8], open: &mut Open) -> Result<()> {
+    let id = (u64_at(record, 8)?, u64_at(record, 16)?);
+    let folder = u32_at(record, 68)? & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if folder || u32_at(record, 56)? & REASON_CLOSE != 0 {
+        open.remove(&id);
+    } else {
+        open.insert(id, (u64_at(record, 24)?, u64_at(record, 32)?));
+    }
+    Ok(())
+}
+
+/// Sorts one change into what must be read again.
+fn note(record: &[u8], all: &mut Changes) -> Result<()> {
+    let id = (u64_at(record, 8)?, u64_at(record, 16)?);
+    let parent = (u64_at(record, 24)?, u64_at(record, 32)?);
+    let reason = u32_at(record, 56)?;
+    let attributes = u32_at(record, 68)?;
+    all.parents.insert(parent);
+    const FRESH: u32 = REASON_FILE_CREATE
+        | REASON_RENAME_NEW_NAME
+        | REASON_SECURITY_CHANGE
+        | REASON_REPARSE_POINT_CHANGE;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        if reason & FRESH != 0 {
+            all.fresh.insert(id);
+        }
+    } else {
+        all.files.insert(id);
+        if reason & REASON_HARD_LINK_CHANGE != 0 {
+            all.relinked.insert(id);
         }
     }
     Ok(())
@@ -328,7 +433,11 @@ pub(crate) fn names_of(path: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Changes, parse};
+    use super::{Changes, Open, each, note, still_open};
+
+    fn parse(bytes: &[u8], all: &mut Changes) -> std::io::Result<()> {
+        each(bytes, |r| note(r, all))
+    }
 
     fn record(id: u64, parent: u64, reason: u32, attributes: u32) -> Vec<u8> {
         let mut r = vec![0u8; 80];
@@ -352,6 +461,21 @@ mod tests {
         assert_eq!(c.fresh, [(6, 0)].into());
         assert_eq!(c.relinked, [(7, 0)].into());
         assert_eq!(c.files, [(5, 0), (7, 0)].into());
+    }
+
+    #[test]
+    fn files_count_as_open_until_a_record_says_closed() {
+        let mut open = Open::new();
+        for (id, parent, reason, attributes) in [
+            (5, 1, 0x2, 0),
+            (6, 1, 0x2, 0),
+            (6, 1, 0x8000_0002, 0),
+            (7, 1, 0x100, 0x10), // a folder
+            (5, 2, 0x2002, 0),   // renamed while open
+        ] {
+            assert!(still_open(&record(id, parent, reason, attributes), &mut open).is_ok());
+        }
+        assert_eq!(open, [((5, 0), (2, 0))].into());
     }
 
     #[test]

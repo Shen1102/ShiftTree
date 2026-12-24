@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use scan_walk::RowKind;
+use scan_walk::update::{Position, apply};
 use shifttree_core::SizeKind;
 use shifttree_scan::client::{Launch, ScanError, Scanner, Update};
 use shifttree_scan::protocol::Mode;
@@ -300,4 +301,101 @@ fn no_preview_is_sent_unless_asked_for() -> Result<(), Box<dyn std::error::Error
     )?;
     assert_eq!(previews, 0);
     Ok(())
+}
+
+#[test]
+fn the_scanner_collects_what_changed_since_a_scan() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let root = dir.path();
+    write(&root.join(r"quiet\a.bin"), 1_000)?;
+    let Some(at) = Position::now(root) else {
+        eprintln!("skipped: this drive has no change journal");
+        return Ok(());
+    };
+    let go = AtomicBool::new(false);
+    let mut scanner = Scanner::start(&exe(), Launch::Normal)?;
+    let old = scanner.scan(root, Mode::Walk, 0, 0, &go, |_| {})?.tree;
+    write(&root.join(r"new\b.bin"), 20_000)?;
+    let changed = scanner.changes(root, &at, 1000, &go)?;
+    let now = apply(&old, root, changed, &Default::default())?.tree;
+    assert_eq!(now.size(now.root(), SizeKind::Logical), 21_000);
+    // A folder that took this one's place: a full Scan is needed, and the Scanner lives on.
+    let other = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let r = scanner.changes(other.path(), &at, 1000, &go);
+    assert!(matches!(r, Err(ScanError::Failed(_))));
+    assert!(scanner.is_alive());
+    Ok(())
+}
+
+/// The whole way, on the drive these tests are on. Needs admin rights, as on GitHub.
+#[test]
+fn an_instant_rescan_after_a_fast_scan_sees_into_closed_folders()
+-> Result<(), Box<dyn std::error::Error>> {
+    if !scan_ntfs::is_elevated() {
+        eprintln!("skipped: needs admin rights");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let fixture = dir.path();
+    let drive = PathBuf::from(&fixture.to_string_lossy()[..3]);
+    let closed = fixture.join("closed");
+    write(&closed.join(r"in\old.bin"), 30_000)?;
+    write(&fixture.join(r"open\old.bin"), 30_000)?;
+    let icacls = |args: &[&str]| {
+        std::process::Command::new("icacls")
+            .arg(&closed)
+            .args(args)
+            .output()
+    };
+    // Nobody may list it or what is in it.
+    icacls(&["/deny", "*S-1-1-0:(OI)(CI)(RD)"])?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        assert!(std::fs::read_dir(&closed).is_err(), "not closed");
+        let go = AtomicBool::new(false);
+        let mut scanner = Scanner::start(&exe(), Launch::Normal)?;
+        let mut last = String::new();
+        // A busy drive may ask for a full Scan now and then, but not every time.
+        for n in 1..=3u64 {
+            let at = Position::earlier(&drive, 120).ok_or("no change journal")?;
+            let old = scanner.scan(&drive, Mode::Fast, 0, 0, &go, |_| {})?;
+            write(&closed.join(format!(r"in\new{n}.bin")), 50_000)?;
+            write(&closed.join(format!(r"in\deep{n}\new.bin")), 5_000)?;
+            write(&fixture.join(format!(r"open\new{n}.bin")), 70_000)?;
+            let started = Instant::now();
+            let changed = scanner.changes(&drive, &at, old.tree.len() / 20, &go);
+            let now = match changed.map_err(|e| e.to_string()).and_then(|c| {
+                apply(&old.tree, &drive, c, &Default::default()).map_err(|e| e.to_string())
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("try {n}: {e}");
+                    last = e;
+                    continue;
+                }
+            };
+            eprintln!(
+                "{} items, {} folders read again in {:.2?}",
+                now.tree.len(),
+                now.folders,
+                started.elapsed()
+            );
+            let size = |p: &Path| {
+                let t = &now.tree;
+                let mut at = t.root();
+                for part in p.components().skip(2) {
+                    at = t.child_named(at, &part.as_os_str().to_string_lossy())?;
+                }
+                Some((t.size(at, SizeKind::Logical), t.is_unreadable(at)))
+            };
+            assert_eq!(size(&closed), Some((30_000 + n * 55_000, false)));
+            assert_eq!(
+                size(&fixture.join("open")),
+                Some((30_000 + n * 70_000, false))
+            );
+            return Ok(());
+        }
+        Err(last.into())
+    })();
+    icacls(&["/remove:d", "*S-1-1-0"])?;
+    result
 }

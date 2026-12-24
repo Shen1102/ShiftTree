@@ -17,7 +17,7 @@ A Scan that reads the NTFS Master File Table directly; requires admin rights and
 _Avoid_: MFT mode, admin scan
 
 **Instant Rescan**:
-A rescan after a Walk Scan that reads only the folders that changed since; the result is the same as a new Walk Scan.
+A rescan that reads only the folders that changed since the last Scan; the result is the same as scanning everything again.
 _Avoid_: refresh, incremental scan
 
 **Walk Scan**:
