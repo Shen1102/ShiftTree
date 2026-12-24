@@ -190,8 +190,10 @@ fn decode_body(body: &[u8], version: u16) -> Result<Snapshot, SnapshotError> {
                     .ok_or(SnapshotError::Corrupt("exact name length"))?,
             )?;
             let units = bytes
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .as_chunks()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
                 .collect();
             exact_names.push((id, units));
         }
@@ -400,9 +402,8 @@ impl<'a> Cursor<'a> {
             n.checked_mul(4)
                 .ok_or(SnapshotError::Corrupt("column size"))?,
         )?;
-        Ok(b.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        let (numbers, _) = b.as_chunks();
+        Ok(numbers.iter().map(|c| u32::from_le_bytes(*c)).collect())
     }
 
     fn u64s(&mut self, n: usize) -> Result<Vec<u64>, SnapshotError> {
@@ -410,12 +411,7 @@ impl<'a> Cursor<'a> {
             n.checked_mul(8)
                 .ok_or(SnapshotError::Corrupt("column size"))?,
         )?;
-        Ok(b.chunks_exact(8)
-            .map(|c| {
-                let mut a = [0u8; 8];
-                a.copy_from_slice(c);
-                u64::from_le_bytes(a)
-            })
-            .collect())
+        let (numbers, _) = b.as_chunks();
+        Ok(numbers.iter().map(|c| u64::from_le_bytes(*c)).collect())
     }
 }

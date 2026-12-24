@@ -54,11 +54,12 @@ impl Fingerprints {
         let meta = fs::metadata(path)?;
         same_size(&meta)?;
         let key = key(path);
-        if let Some(k) = self.map().get_mut(&key) {
-            if k.size == size && k.modified == meta.last_write_time() {
-                k.used = true;
-                return Ok(k.print);
-            }
+        if let Some(k) = self.map().get_mut(&key)
+            && k.size == size
+            && k.modified == meta.last_write_time()
+        {
+            k.used = true;
+            return Ok(k.print);
         }
         let mut f = File::open(path)?;
         let meta = f.metadata()?;
@@ -127,7 +128,9 @@ fn parse(bytes: &[u8]) -> Option<HashMap<[u8; 16], Known>> {
         return None;
     }
     records
-        .chunks_exact(RECORD)
+        .as_chunks::<RECORD>()
+        .0
+        .iter()
         .map(|r| {
             Some((
                 r[..16].try_into().ok()?,

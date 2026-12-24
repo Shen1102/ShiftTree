@@ -22,12 +22,18 @@ A fast, Windows-first disk space analyzer: see what is using space, what changed
 
 ## Develop
 
-Requires Rust (stable, MSVC), Node 26, pnpm and the VS C++ build tools. `scripts/env.ps1` puts the project toolchain on PATH for the current shell.
+Requires Rust 1.94 or later (MSVC), Node 26, pnpm and the VS C++ build tools. `scripts/env.ps1` puts the project toolchain on PATH for the current shell.
 
 ```powershell
 . .\scripts\env.ps1
 cd app; pnpm install; pnpm tauri dev
 ```
+
+## Release
+
+`scripts/package.ps1` builds the installer and a zip that needs no installing into `target\package`. To release, set `version` in the root `Cargo.toml`, commit, then push a tag of the same version (`v0.1.0`). GitHub runs every check, builds both and puts them in a draft release; publish it from the Releases page.
+
+The files are not code-signed, so Windows SmartScreen warns the first time one is run.
 
 ## Command line
 

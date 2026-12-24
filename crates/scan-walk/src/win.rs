@@ -357,7 +357,9 @@ fn parse(bytes: &[u8], out: &mut Vec<Listed>) -> std::io::Result<()> {
         let name_len = u32_at(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)) as usize;
         let name_bytes = rec.get(header..header + name_len).ok_or_else(bad)?;
         let name: Vec<u16> = name_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let dots = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];

@@ -1,0 +1,44 @@
+# Pushing a tag such as v0.1.0 runs the checks, builds the installer and the zip, and puts
+# them in a draft release. Nobody else sees it until someone publishes it by hand.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+
+  package:
+    needs: checks
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # to make the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'shifttree').version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME, but Cargo.toml says $version" }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: npm install --global pnpm@12.29.0
+      - run: pnpm install --frozen-lockfile
+        working-directory: app
+      - run: ./scripts/package.ps1
+      - name: Make the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem target/package -File).FullName
+          gh release create $env:GITHUB_REF_NAME $files --draft --verify-tag --generate-notes --title "ShiftTree $env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { throw "Could not make the release" }
