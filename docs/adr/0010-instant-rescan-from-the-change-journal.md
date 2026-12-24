@@ -15,4 +15,4 @@ A Walk Scan of a big drive takes 10 to 80 seconds, and most rescans follow a few
 - Sizes of unchanged files are kept from the Fast Scan, and changed files are asked for theirs: both are more exact than the folder listings a Walk Scan has.
 - A changed folder that can't be read, or that the Tree does not know, means a full Scan, never a silent gap. So does a Fast Scan that met damaged records.
 
-Not covered: saved Scans opened later are not updated: the journal is small (32 MB by default, 1.5 to 5.5 hours of busy use on the test PC).
+The journal is small (32 MB by default, 1.5 to 5.5 hours of busy use on the test PC), so this helps rescans of the same day, not of last month. Saved Scans can go on from it too: see [ADR 0012](0012-saved-scans-catch-up.md).

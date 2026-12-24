@@ -114,7 +114,9 @@
   let ticks = $state(false);
   /** New ids are on their way: a click now would be about the old ones. */
   let swapping = $state(false);
-  const updating = $derived(live && phase === "results" && !!summary?.canUpdate && !liveNote);
+  /** A saved scan was just opened, and what changed since is being read. */
+  let catching = $state(false);
+  const updating = $derived(live && !catching && phase === "results" && !!summary?.canUpdate && !liveNote);
   $effect(() => {
     if (!updating) return;
     let on = true;
@@ -129,7 +131,7 @@
           if (found.state === "ready") {
             if (on && !ticks && !reviewing) await showChanges();
             else await api.forgetChanges();
-          }
+          } else if (found.state === "same") nothingNew();
           if (on && found.state !== "failed") liveAt = new Date().toLocaleTimeString();
         } catch (e) {
           p = pace(p, { state: "failed", reason: String(e) }, performance.now() - started);
@@ -144,6 +146,32 @@
       clearTimeout(timer);
     };
   });
+
+  /** A saved scan on screen turned out to be how things are now. */
+  function nothingNew(ms = 0) {
+    if (summary?.mode === "saved") summary = { ...summary, mode: "update", changedFolders: 0, savedAt: null, elapsedMs: ms };
+  }
+
+  /** Brings a saved scan up to date, if that takes no admin rights and no full scan. */
+  async function catchUp() {
+    const version = summary?.version;
+    const started = performance.now();
+    catching = true;
+    try {
+      const found = await api.lookForChanges();
+      if (summary?.version !== version || phase !== "results") return;
+      if (found.state === "same") nothingNew(Math.round(performance.now() - started));
+      else if (found.state === "ready") {
+        // Ticks and the Review screen are about the ids on screen.
+        if (ticks || reviewing) await api.forgetChanges();
+        else await showChanges();
+      }
+    } catch {
+      // It stays the saved scan, and says so.
+    } finally {
+      catching = false;
+    }
+  }
 
   /** Swaps in the new results: same folder, selection and open folders, under their new ids. */
   async function showChanges() {
@@ -164,7 +192,8 @@
       ]);
       // How the results were made, and how long that took, stays as it was.
       const { mode: how, elapsedMs, note, changedFolders, savedAt } = summary;
-      summary = { ...s.summary, mode: how, elapsedMs, note, changedFolders, savedAt };
+      // (A saved scan is one no longer.)
+      summary = how === "saved" ? s.summary : { ...s.summary, mode: how, elapsedMs, note, changedFolders, savedAt };
       if (changes) changes = { ...changes, after: s.summary.onDisk };
       current = folder;
       selected = nowSelected;
@@ -365,6 +394,7 @@
       showSkipped = false;
       current = await api.children(summary.rootId, mode);
       phase = "results";
+      if (summary.canUpdate) void catchUp();
     } catch (e) {
       error = String(e);
       phase = summary ? "results" : "start";
@@ -634,7 +664,7 @@
     </section>
 
     {#if summary.mode === "saved"}
-      <div class="notice">This is the saved scan from {formatAgo(summary.savedAt ?? 0)}; files may have changed since. Rescan to see them as they are now and what changed.</div>
+      <div class="notice">This is the saved scan from {formatAgo(summary.savedAt ?? 0)}; {catching ? "looking for what changed since…" : "files may have changed since. Rescan to see them as they are now and what changed."}</div>
     {/if}
     {#if changes}
       <ChangesNotice {changes} base={summary.path} playing={replay != null} onplay={showMap && look.view === "treemap" ? playChanges : null} />

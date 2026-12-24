@@ -205,3 +205,39 @@ fn a_volume_is_the_same_whatever_its_letter_case() -> Result<(), Box<dyn std::er
     );
     Ok(())
 }
+
+#[test]
+fn the_newest_snapshot_can_carry_a_note_for_the_next_scan() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let store = LocalSnapshotStore::open(dir.path(), Retention::default())?;
+    let first = store.save(&snap("D:", 100)?)?;
+    assert_eq!(store.note(&first), None);
+    store.set_note(&first, b"go on from here")?;
+    assert_eq!(store.note(&first).as_deref(), Some(&b"go on from here"[..]));
+    assert_eq!(store.list("D:")?.len(), 1, "a note is no Snapshot");
+    let pinned = store.set_pinned(&first, true)?;
+    assert!(store.note(&pinned).is_some());
+
+    // It is about one Snapshot only.
+    let other = store.save(&snap("C:", 100)?)?;
+    let second = store.save(&snap("D:", 200)?)?;
+    assert_eq!(store.note(&second), None);
+    assert_eq!(store.note(&other), None);
+    store.set_note(&second, b"later")?;
+    assert_eq!(store.note(&second).as_deref(), Some(&b"later"[..]));
+    assert_eq!(store.note(&pinned), None);
+
+    // A damaged one counts as none.
+    for f in std::fs::read_dir(dir.path())? {
+        let f = f?.path();
+        if f.extension().is_some_and(|e| e == "note") {
+            let mut b = std::fs::read(&f)?;
+            let mid = b.len() - 6;
+            b[mid] ^= 0x10;
+            std::fs::write(&f, b)?;
+        }
+    }
+    assert_eq!(store.note(&second), None);
+    Ok(())
+}

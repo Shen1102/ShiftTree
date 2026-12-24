@@ -6,7 +6,7 @@
 //! atomic rename, with no index file to fall out of step.
 
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::snapshot::{Snapshot, SnapshotError};
@@ -14,6 +14,9 @@ use crate::tree::Tree;
 
 const EXT: &str = "snap";
 const PINNED: &str = ".pinned";
+const NOTE: &str = "note";
+/// A larger note is damaged.
+const MAX_NOTE: u64 = 64 << 20;
 
 /// Which Snapshots are deleted automatically. Pinned Snapshots are never deleted
 /// and do not count towards either limit.
@@ -176,6 +179,41 @@ impl LocalSnapshotStore {
         }
         self.info(&to)
             .ok_or(SnapshotError::Corrupt("renamed file name"))
+    }
+
+    /// Keeps `note` beside a Snapshot, for whoever opens it. There is one per Volume, so
+    /// it replaces that of an earlier Snapshot: `<volume>.note`, one zstd frame (with
+    /// checksum) of the Snapshot's `taken_at` and the note.
+    pub fn set_note(&self, info: &SnapshotInfo, note: &[u8]) -> Result<(), SnapshotError> {
+        let path = self.note_path(&info.volume);
+        let tmp = path.with_extension("note.tmp");
+        {
+            let mut z = zstd::Encoder::new(File::create(&tmp)?, 3)?;
+            z.include_checksum(true)?;
+            z.write_all(&info.taken_at.to_le_bytes())?;
+            z.write_all(note)?;
+            z.finish()?.sync_all()?;
+        }
+        Ok(fs::rename(&tmp, &path)?)
+    }
+
+    /// The note kept with exactly this Snapshot, if it is there and undamaged.
+    pub fn note(&self, info: &SnapshotInfo) -> Option<Vec<u8>> {
+        let file = File::open(self.note_path(&info.volume)).ok()?;
+        let mut all = Vec::new();
+        zstd::Decoder::new(file)
+            .ok()?
+            .take(MAX_NOTE)
+            .read_to_end(&mut all)
+            .ok()?;
+        let note = (all.len() >= 8).then(|| all.split_off(8))?;
+        (all == info.taken_at.to_le_bytes()).then_some(note)
+    }
+
+    fn note_path(&self, volume: &str) -> PathBuf {
+        // One file however the Volume's letters are cased.
+        let name = encode(&volume.to_ascii_lowercase());
+        self.dir.join(format!("{name}.{NOTE}"))
     }
 
     pub fn load(&self, info: &SnapshotInfo) -> Result<Snapshot, SnapshotError> {

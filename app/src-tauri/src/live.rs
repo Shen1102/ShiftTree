@@ -306,6 +306,67 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_scan_goes_on_from_when_it_was_made() -> Res {
+        let (_dir, root) = temp()?;
+        let Some(state) = scanned(&root)? else {
+            return Ok(());
+        };
+        let data = tempfile::tempdir_in(root.parent().ok_or("no parent")?)?;
+        let store = shifttree_core::LocalSnapshotStore::open(data.path(), Default::default())?;
+        if let Some(w) = lock(&state.walked).as_mut() {
+            w.skipped.push(SkippedItem {
+                path: root.join("closed"),
+                reason: "access denied".into(),
+            });
+        }
+        let walked = lock(&state.walked).clone();
+        save(&store, &*current_tree(&state)?, walked.as_ref())?;
+        let volume = current_tree(&state)?.volume().to_owned();
+        let at = store.list(&volume)?[0].taken_at;
+        drop(state);
+        std::fs::write(root.join("a/big"), [1u8; 90_000])?;
+        std::fs::remove_file(root.join("a/two"))?;
+
+        // As if ShiftTree had been closed and opened again.
+        let state = AppState::default();
+        let opened = load_saved(&store, volume.clone(), at)?;
+        let kept = opened.walked.as_ref().ok_or("nothing kept")?;
+        assert_eq!(kept.skipped.len(), 1);
+        assert_eq!(kept.skipped[0].reason, "access denied");
+        let s = show_saved(&state, opened, Instant::now());
+        assert!(s.can_update);
+        assert_eq!((s.mode, s.logical), ("saved", 38_000), "as it was then");
+        assert!(matches!(look(&state, no_exe), Looked::Ready));
+        let s = show(&state, s.version, 0, &[]).ok_or("not shown")?;
+        assert_eq!((s.summary.mode, s.summary.logical), ("update", 119_000));
+        let now = scan_walk::walk(&root, &Default::default())?.tree;
+        let c = shifttree_core::compare(&*current_tree(&state)?, &now);
+        assert!(c.changes().is_empty(), "{:?}", c.changes());
+
+        // Without word of where to go on from, it only shows what was saved.
+        save(&store, &now, None)?;
+        let at = store.list(&volume)?[0].taken_at;
+        let mut opened = load_saved(&store, volume, at)?;
+        opened.walked = None;
+        let s = show_saved(&state, opened, Instant::now());
+        assert!(!s.can_update);
+        assert!(matches!(look(&state, no_exe), Looked::Failed { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn what_is_kept_with_a_saved_scan_is_refused_when_damaged() {
+        for bad in [
+            &b""[..],
+            b"{}",
+            br#"{"format":2,"path":"D:\\","fast":false,"since":[],"skipped":[]}"#,
+            br#"{"format":1,"path":"D:\\","fast":false,"since":[1,2],"skipped":[]}"#,
+        ] {
+            assert!(Walked::from_bytes(bad).is_none());
+        }
+    }
+
+    #[test]
     fn it_never_asks_for_admin_rights_by_itself() -> Res {
         let (_dir, root) = temp()?;
         let Some(state) = scanned(&root)? else {

@@ -59,7 +59,7 @@ ShiftTree's Walk Scan is 2× slower than dua and uses ~5× the memory of tools t
 
 | # | Item | From | Effort |
 |---|---|---|---|
-| 3.1 | ◐ (saved after every Scan, opened at once from the start screen, Comparison listed after a rescan; the Comparison is animated in the treemap on a click; the rescan is not automatic; see ADR 0006) **Open the last Snapshot instantly, rescan in the background, animate the Comparison** | disktree (P) | S–M |
+| 3.1 | ✅ (saved after every Scan, opened at once from the start screen, Comparison listed after a rescan; the Comparison is animated in the treemap on a click; an opened Snapshot is brought up to date from the change journal, never by a full rescan; see ADR 0006 and 0012) **Open the last Snapshot instantly, rescan in the background, animate the Comparison** | disktree (P) | S–M |
 | 3.2 | ✅ (seeded mutation fuzzing in stable Rust tests, not cargo-fuzz; 2M-case run clean) **Fuzz the Snapshot loader** like the MFT parser | QDirStat crash history (C) | S |
 | 3.3 | ✅ (format, matching and six starter rules in `crates/rules`, see docs/cleanup-rules.md; the git check is a Caution for now) **Cleanup Rule schema:** `markers` (e.g. `target` + `Cargo.toml`, `CACHEDIR.TAG`), `under`, and a **tool-mediated** Risk Level that shows the owning tool's command; build folders in git repos are Safe only if git-ignored and untracked | gdu, eDirStat, dua (P); QDirStat (C) | S–M |
 | 3.4 | ✅ (both scans now keep modified times, a folder having its newest; within a rule items rank by size × (¼ + ¾ × age up to 90 days); items under 1 MiB are counted but not listed) **Rank Suggestions by size × staleness**, drop under 1 MiB | eDirStat (P) | S |

@@ -50,7 +50,7 @@
     <ul>
       {#each scans as s (s.path)}
         <li>
-          <button class="saved" onclick={() => onopen(s)} title="Open at once; rescan for what changed since">
+          <button class="saved" onclick={() => onopen(s)} title="Open at once, then look for what changed since">
             <span class="path">{s.path}</span>
             <span class="when">{formatAgo(s.takenAt)}</span>
           </button>

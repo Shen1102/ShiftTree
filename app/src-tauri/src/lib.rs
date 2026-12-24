@@ -75,6 +75,50 @@ struct Walked {
     fast: bool,
 }
 
+/// [`Walked`], as kept with a saved Scan (docs/adr/0012).
+#[derive(Serialize, Deserialize)]
+struct SavedWalked {
+    /// Another number: written by a version that kept something else.
+    format: u32,
+    path: String,
+    fast: bool,
+    since: Vec<u8>,
+    skipped: Vec<(PathBuf, String)>,
+}
+
+impl Walked {
+    const FORMAT: u32 = 1;
+
+    /// None if it can't be written down (a path that is not valid Unicode).
+    fn to_bytes(&self) -> Option<Vec<u8>> {
+        let skipped = self.skipped.iter();
+        serde_json::to_vec(&SavedWalked {
+            format: Self::FORMAT,
+            path: self.path.clone(),
+            fast: self.fast,
+            since: self.since.to_bytes(),
+            skipped: skipped
+                .map(|s| (s.path.clone(), s.reason.clone()))
+                .collect(),
+        })
+        .ok()
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let s: SavedWalked = serde_json::from_slice(bytes).ok()?;
+        (s.format == Self::FORMAT).then_some(())?;
+        let skipped = s.skipped.into_iter();
+        Some(Self {
+            path: s.path,
+            since: Position::from_bytes(&s.since)?,
+            skipped: skipped
+                .map(|(path, reason)| SkippedItem { path, reason })
+                .collect(),
+            fast: s.fast,
+        })
+    }
+}
+
 type Found = Arc<Vec<rules::Suggestion>>;
 /// Something worked out for one Tree, kept until the next.
 type ForTree<T> = Mutex<Option<(Weak<Tree>, T)>>;
@@ -382,15 +426,16 @@ async fn scan(
     summary.can_update = ran.since.is_some();
     let t = Arc::new(result.tree);
     summary.version = set_tree(&state, t.clone());
-    *lock(&state.walked) = ran.since.map(|since| Walked {
+    let walked = ran.since.map(|since| Walked {
         path: scanned,
         since,
         skipped: result.skipped,
         fast: ran.fast,
     });
+    *lock(&state.walked) = walked.clone();
     match store_of(&state) {
         Ok(store) => {
-            std::thread::spawn(move || save_and_compare(&app2, &store, &t));
+            std::thread::spawn(move || save_and_compare(&app2, &store, &t, walked));
         }
         Err(e) => {
             let _ = app2.emit(
@@ -594,15 +639,34 @@ struct Changes {
 /// At most this many changes are listed.
 const CHANGES_SHOWN: usize = 50;
 
+/// Saves a Scan, with what an Instant Rescan needs to go on from it later.
+fn save(
+    store: &shifttree_core::LocalSnapshotStore,
+    t: &Tree,
+    walked: Option<&Walked>,
+) -> Result<(), shifttree_core::SnapshotError> {
+    let info = store.save_tree(t, saved::now())?;
+    if let Some(note) = walked.and_then(Walked::to_bytes) {
+        // Without it, the next Rescan is a full one.
+        let _ = store.set_note(&info, &note);
+    }
+    Ok(())
+}
+
 /// Saves the Scan just made, then compares it with the last saved one of the same
 /// place (in the background: the results are already on screen).
-fn save_and_compare(app: &AppHandle, store: &shifttree_core::LocalSnapshotStore, t: &Tree) {
+fn save_and_compare(
+    app: &AppHandle,
+    store: &shifttree_core::LocalSnapshotStore,
+    t: &Tree,
+    walked: Option<Walked>,
+) {
     let previous = store
         .list(t.volume())
         .ok()
         .and_then(|l| l.into_iter().next());
-    let saved = match store.save_tree(t, saved::now()) {
-        Ok(_) => Saved {
+    let saved = match save(store, t, walked.as_ref()) {
+        Ok(()) => Saved {
             ok: true,
             message: "Saved".into(),
         },
@@ -687,29 +751,57 @@ async fn open_saved(
     path: String,
     taken_at: u64,
 ) -> Result<ScanSummary, String> {
-    let started = Instant::now();
     let store = store_of(&state)?;
+    let started = Instant::now();
+    let opened = tauri::async_runtime::spawn_blocking(move || load_saved(&store, path, taken_at))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(show_saved(&state, opened, started))
+}
+
+/// A saved Scan as it was read.
+struct Opened {
+    path: String,
+    snap: shifttree_core::Snapshot,
+    /// If changes since then can be followed.
+    walked: Option<Walked>,
+}
+
+fn load_saved(
+    store: &shifttree_core::LocalSnapshotStore,
+    path: String,
+    taken_at: u64,
+) -> Result<Opened, String> {
     let info = store
         .list(&path)
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|i| i.taken_at == taken_at)
         .ok_or("That saved scan is no longer there")?;
-    let snap = tauri::async_runtime::spawn_blocking(move || store.load(&info))
-        .await
-        .map_err(|e| e.to_string())?
+    let snap = store
+        .load(&info)
         .map_err(|e| format!("That saved scan can't be opened: {e}"))?;
-    let t = snap.tree;
+    let path = if drives::is_drive_root(&format!("{path}\\")) {
+        format!("{path}\\")
+    } else {
+        path
+    };
+    let walked = store
+        .note(&info)
+        .and_then(|b| Walked::from_bytes(&b))
+        .filter(|w| w.path.eq_ignore_ascii_case(&path));
+    Ok(Opened { path, snap, walked })
+}
+
+/// Puts a saved Scan on screen.
+fn show_saved(state: &AppState, opened: Opened, started: Instant) -> ScanSummary {
+    let t = opened.snap.tree;
     let root = t.root();
     let mut summary = ScanSummary {
         version: 0,
-        can_update: false,
+        can_update: opened.walked.is_some(),
         root_id: root.index(),
-        path: if drives::is_drive_root(&format!("{path}\\")) {
-            format!("{path}\\")
-        } else {
-            path
-        },
+        path: opened.path,
         entries: t.len(),
         files: t.file_count(root),
         on_disk: t.size(root, SizeKind::OnDisk),
@@ -724,11 +816,16 @@ async fn open_saved(
         changed_folders: 0,
         note: None,
         damaged_records: 0,
-        saved_at: Some(snap.taken_at),
+        saved_at: Some(opened.snap.taken_at),
     };
+    // Never the one with the other's Tree.
     *lock(&state.walked) = None;
-    summary.version = set_tree(&state, Arc::new(t));
-    Ok(summary)
+    summary.version = set_tree(state, Arc::new(t));
+    *lock(&state.walked) = opened.walked.map(|w| Walked {
+        path: summary.path.clone(),
+        ..w
+    });
+    summary
 }
 
 /// The data folder, its drive's free space, and the least kept free there.
