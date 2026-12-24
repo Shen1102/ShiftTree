@@ -16,6 +16,7 @@ shifttree-scan = { path = "crates/shifttree-scan" }
 rules = { path = "crates/rules" }
 recycle = { path = "crates/recycle" }
 dupes = { path = "crates/dupes" }
+export = { path = "crates/export" }
 treemap = { path = "crates/treemap" }
 
 [workspace.lints.clippy]

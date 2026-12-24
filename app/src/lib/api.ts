@@ -229,6 +229,9 @@ export interface Described {
 export const describe = (id: number) => invoke<Described>("describe", { id });
 /** The ids from the root down to `id`, both included. */
 export const ancestors = (id: number) => invoke<number[]>("ancestors", { id });
+/** Writes folder `id` to `path` (JSON if it ends in .json, else CSV), without items under 1 MB. */
+export const exportFolder = (id: number, path: string, scannedAt: number | null) =>
+  invoke<{ items: number; leftOut: number }>("export_folder", { id, path, scannedAt });
 /** The folder holding the item at `path`, if the scan has it. */
 export const locate = (path: string) => invoke<number | null>("locate", { path });
 export const onProgress = (f: (p: Progress) => void): Promise<UnlistenFn> =>

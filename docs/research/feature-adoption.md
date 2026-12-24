@@ -41,7 +41,7 @@ ShiftTree's Walk Scan is 2× slower than dua and uses ~5× the memory of tools t
 | 1.4 | **Reject torn records** (update-sequence check) and mark the folder as partial instead of failing | WinDirStat (C), ntfs-ng | S | `scan-ntfs` |
 | 1.5 | **Parity fixtures on a scripted VHDX:** compressed, WOF, sparse, ADS, 300 hardlinks, junction, symlink, long path, cloud placeholder, folder Scan containing only a non-first Hardlink | ntfs-ng (P), WinDirStat (C) | M | `scan-ntfs`, `scan-walk` |
 | 1.6 | ✅ **Live top-level preview** while scanning (≤ 1 update/s, ≤ 128 buckets + "other") | disktree (P) | S–M | Scanner protocol, app |
-| 1.7 | ✅ (CLI exit code waits for the CLI) **Incomplete-scan markers:** partial flag propagated to ancestors, badge in list and treemap, "Unreadable folders" list with reasons, CLI exits non-zero | WinDirStat, QDirStat (C) | S | `shifttree-core`, scanners, app |
+| 1.7 | ✅ **Incomplete-scan markers:** partial flag propagated to ancestors, badge in list and treemap, "Unreadable folders" list with reasons, CLI exits non-zero | WinDirStat, QDirStat (C) | S | `shifttree-core`, scanners, app |
 | 1.8 | ✅ (`<Free space>` as a header figure; a treemap tile waits for Phase 2) **`<Unknown>` and `<Free space>` Entries** at the Volume root so totals reconcile with Explorer (reserved/metadata, inside unreadable folders, remainder) | WinDirStat, SquirrelDisk (C) | S | `shifttree-core`, Scanner, app |
 
 ## Phase 2 — Treemap (roadmap step 4)
@@ -74,7 +74,7 @@ ShiftTree's Walk Scan is 2× slower than dua and uses ~5× the memory of tools t
 - ◐ (Duplicates tab: size buckets → BLAKE3 fingerprint of 3×64 KiB, one reader thread per processor (up to 16), fingerprints remembered in the data folder and reused while a file's size and modified time are unchanged, Probable/Same labels, "Check every byte" per group, Hardlinks and Cloud Placeholders left out, biggest savings first, minimum size 1/10/100 MB; deleting ticked copies through the Review screen, with keep rules (outside Downloads, oldest, newest, shortest path) that never tick what a project or program may need; still to do: replace-with-hardlink) **Duplicate finder:** size buckets while scanning → quick fingerprint (head/tail) → exact BLAKE3 for anything acted on ("probable" label otherwise); Hardlinks never duplicates; skip Cloud Placeholders; biggest savings first; fingerprint cache; keep rules; re-verify; optional replace-with-hardlink (SquirrelDisk, WinDirStat (C); eDirStat (P)).
 - **Hilbert/Moore layouts for Comparisons** — stable between Snapshots; take from the MIT HPI prototype.
 - **Compact Snapshot encoding** (delta-varint leaf blocks, interned names) before the format is frozen (disktree, eDirStat (P)).
-- **CLI:** `shifttree diff a.snap b.snap`, flame-graph export, `--ignore-from`, age filters; answer from the running app when possible.
+- ◐ (`shifttree-cli` scans, lists and exports CSV/JSON) **CLI:** `shifttree diff a.snap b.snap`, flame-graph export, `--ignore-from`, age filters; answer from the running app when possible.
 - **Views:** icicle/flame graph, sunburst with folded tails, age and size-distribution charts, age × size scatter.
 - **Folder scan via the MFT**; live updates on non-USN Volumes via change notifications.
 - **Leftovers of uninstalled apps**, Docker VHDX + `docker system prune` Suggestion, copy-before-delete, user-defined actions (opt-in), hand-off of marked list to a coding agent.

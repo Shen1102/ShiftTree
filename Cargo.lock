@@ -1004,6 +1004,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "export"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shifttree-core",
+ "tempfile",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3184,6 +3194,7 @@ name = "shifttree"
 version = "0.1.0"
 dependencies = [
  "dupes",
+ "export",
  "recycle",
  "rules",
  "scan-walk",
@@ -3197,6 +3208,17 @@ dependencies = [
  "tauri-plugin-opener",
  "treemap",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "shifttree-cli"
+version = "0.1.0"
+dependencies = [
+ "export",
+ "scan-walk",
+ "serde_json",
+ "shifttree-core",
+ "tempfile",
 ]
 
 [[package]]

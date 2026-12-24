@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
-  import { open } from "@tauri-apps/plugin-dialog";
+  import { open, save } from "@tauri-apps/plugin-dialog";
   import TreeRows from "$lib/TreeRows.svelte";
   import Treemap from "$lib/Treemap.svelte";
   import TypesPanel from "$lib/TypesPanel.svelte";
@@ -72,6 +72,9 @@
   let changes = $state<Changes | null>(null);
   /** Why the scan just made wasn't saved, if it wasn't. */
   let saveNote = $state("");
+  /** What was last exported, until the next scan or a click. */
+  let exportNote = $state("");
+  let exporting = $state(false);
 
   /** What the Review screen is showing, if it is open. */
   let reviewing = $state<{ load: (limit: number) => Promise<Review>; remove: () => Promise<Deleted> } | null>(null);
@@ -232,6 +235,7 @@
     ruleFilter = null;
     changes = null;
     saveNote = "";
+    exportNote = "";
     phase = "scanning";
     try {
       summary = await api.scan(path);
@@ -256,6 +260,7 @@
     ruleFilter = null;
     changes = null;
     saveNote = "";
+    exportNote = "";
     phase = "scanning";
     try {
       summary = await api.openSaved(s.path, s.takenAt);
@@ -272,6 +277,30 @@
   async function chooseFolder() {
     const picked = await open({ directory: true, title: "Choose a folder to scan" });
     if (typeof picked === "string") startScan(picked);
+  }
+
+  async function exportCurrent() {
+    if (!current || !summary) return;
+    const { id, name } = current.folder;
+    const path = await save({
+      title: `Export ${current.path}`,
+      defaultPath: `${name.replace(/[\\/:*?"<>|]/g, "")} sizes.csv`,
+      filters: [
+        { name: "CSV, for spreadsheets", extensions: ["csv"] },
+        { name: "JSON, for programs", extensions: ["json"] },
+      ],
+    });
+    if (!path) return;
+    exporting = true;
+    exportNote = "";
+    try {
+      const d = await api.exportFolder(id, path, summary.savedAt ?? null);
+      exportNote = `Exported ${formatCount(d.items)} items to ${path}.${d.leftOut ? ` ${formatCount(d.leftOut)} under 1 MB were left out; their folders still count them.` : ""}`;
+    } catch (e) {
+      error = String(e);
+    } finally {
+      exporting = false;
+    }
   }
 
   async function toggle(row: Row) {
@@ -464,6 +493,7 @@
         <svg viewBox="0 0 16 16"><path d="M2.5 3.5h3v3h-3zM2.5 9.5h3v3h-3zM7.5 5h6M7.5 11h6" /></svg>
         Types
       </button>
+      <button class="secondary" disabled={exporting} title="Save this folder's sizes as a CSV or JSON file" onclick={exportCurrent}>{exporting ? "Exporting…" : "Export…"}</button>
       <button class="secondary" onclick={() => startScan(summary!.path)}>Rescan</button>
     </header>
 
@@ -472,7 +502,7 @@
         <span class="big">{formatBytes(sizeOf(current.folder, mode))}</span>
         <span class="label">
           in {current.path}{#if current.crumbs.length === 1 && summary.driveTotal != null && summary.driveFree != null}
-            · {formatBytes(summary.driveFree)} free of {formatBytes(summary.driveTotal)}{/if}
+            {" · "}{formatBytes(summary.driveFree)} free of {formatBytes(summary.driveTotal)}{/if}
         </span>
       </div>
       <div><span class="big">{formatCount(current.folder.files)}</span><span class="label">files</span></div>
@@ -487,6 +517,12 @@
     {/if}
     {#if saveNote}
       <div class="notice">{saveNote}</div>
+    {/if}
+    {#if exportNote}
+      <div class="notice">
+        <span>{exportNote}</span>
+        <button class="link" onclick={() => (exportNote = "")}>Dismiss</button>
+      </div>
     {/if}
     {#if summary.note}
       <div class="notice">{summary.note}</div>

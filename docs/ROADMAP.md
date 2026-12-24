@@ -18,7 +18,7 @@ From [research/feature-adoption.md](research/feature-adoption.md) Phase 0: long 
 - ◐ Duplicate finder by content (size → partial hash → full hash), hardlink-aware: finding, checking and deleting copies done; replacing copies with hardlinks still to do
 - Live updates from the USN journal ("instant rescan")
 - Sunburst view
-- CSV / JSON export, headless CLI
+- ✅ CSV / JSON export (Export… in the app for the folder in view, items of 1 MB and up) and `shifttree-cli` (Walk Scans; lists the biggest items, exports everything or from a size up; exit code 3 when some folders could not be read)
 - Network-share tuning, ReFS / exFAT polish
 - Releases built by GitHub Actions and published to GitHub Releases
 

@@ -1500,6 +1500,52 @@ fn reveal(app: AppHandle, state: State<'_, AppState>, id: u32) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+/// Items smaller than this are left out of exports: a whole drive would otherwise make a
+/// file of hundreds of MB. `shifttree-cli` can export everything.
+const EXPORT_MIN: u64 = 1 << 20;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Exported {
+    items: u64,
+    left_out: u64,
+}
+
+/// Writes folder `id` of the Scan to `path`: JSON if it ends in `.json`, else CSV.
+#[tauri::command]
+async fn export_folder(
+    state: State<'_, AppState>,
+    id: u32,
+    path: PathBuf,
+    scanned_at: Option<u64>,
+) -> Result<Exported, String> {
+    let tree = current_tree(&state)?;
+    let from = tree.entry(id).ok_or("That folder is no longer there")?;
+    let json = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let opts = export::Options {
+        format: if json {
+            export::Format::Json
+        } else {
+            export::Format::Csv
+        },
+        min_size: EXPORT_MIN,
+        folders_only: false,
+        scanned_at,
+    };
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        export::write_file(&tree, from, &opts, &path)
+            .map_err(|e| format!("Could not write {}: {e}", path.display()))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(Exported {
+        items: done.items,
+        left_out: done.left_out,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -1532,7 +1578,8 @@ pub fn run() {
             review_copies,
             delete_copies,
             children,
-            reveal
+            reveal,
+            export_folder
         ])
         .run(tauri::generate_context!());
     if let Err(e) = app {

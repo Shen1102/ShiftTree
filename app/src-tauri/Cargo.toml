@@ -32,6 +32,7 @@ treemap.workspace = true
 rules.workspace = true
 recycle.workspace = true
 dupes.workspace = true
+export.workspace = true
 tauri-plugin-dialog = "2"
 
 [target.'cfg(windows)'.dependencies]
