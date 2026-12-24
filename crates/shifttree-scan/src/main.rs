@@ -26,6 +26,7 @@ mod scanner {
     use shifttree_core::{Snapshot, Tree};
     use shifttree_scan::pipe::{self, PipeEnd};
     use shifttree_scan::protocol::{self, Event, Mode, Request, SkippedItem};
+    use shifttree_scan::reason_text;
 
     /// Most skipped folders sent by name; the total is always sent.
     const MAX_SKIPPED_SENT: usize = 1000;
@@ -216,16 +217,6 @@ mod scanner {
                 cancelled: false,
                 message: "The scanner hit an internal error".into(),
             },
-        }
-    }
-
-    /// Why a folder could not be read, in a few plain words.
-    fn reason_text(e: &std::io::Error) -> String {
-        match (e.kind(), e.raw_os_error()) {
-            (std::io::ErrorKind::PermissionDenied, _) | (_, Some(5)) => "access denied".into(),
-            (_, Some(32 | 33)) => "in use by another program".into(),
-            (std::io::ErrorKind::NotFound, _) => "removed during the scan".into(),
-            _ => e.to_string(),
         }
     }
 

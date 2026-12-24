@@ -151,8 +151,12 @@ pub fn seed_files() -> Vec<(Vec<u8>, Tree)> {
         let (body, _) = body_of(&file);
         let n = t.len();
         out.push((file, t.clone()));
+        // Version 5 has no hardlink identities.
+        let links = t.hardlink_identities().count();
+        let v5 = &body[..body.len() - 4 - 12 * links];
+        out.push((file_of(v5, 5), t.clone()));
         // Version 4 and 3 have no modified times (the seeds have none to lose).
-        let v4 = &body[..body.len() - 4 * n];
+        let v4 = &v5[..v5.len() - 4 * n];
         out.push((file_of(v4, 4), t.clone()));
         out.push((file_of(v4, 3), t.clone()));
         let order = 4 * (n - 1);

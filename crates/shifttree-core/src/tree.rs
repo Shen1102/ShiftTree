@@ -106,7 +106,77 @@ impl TreeBuilder {
         }
     }
 
-    pub fn push(&mut self, e: RawEntry) {
+    /// Starts from an earlier Scan of the same place, for a Scanner that knows which
+    /// parts of it changed. Every Entry keeps its [`EntryId::index`] as its key, so new
+    /// Entries need keys from `old.len()` up, and the root's key is 0.
+    ///
+    /// `left_out` (by index) are Entries that are gone, or that the caller pushes again
+    /// with fresh values; pushing one under its old key keeps what is inside it.
+    /// `relisted` are folders whose contents the caller has read again, so an old
+    /// Unreadable mark no longer counts. The `<Unknown>` Entry is not carried over.
+    pub fn from_tree(old: &Tree, left_out: &[bool], relisted: &[bool]) -> Self {
+        let mut b = Self::new(old.volume.clone(), 0);
+        let is = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
+        let unknown = old
+            .children(old.root())
+            .find(|&c| old.name(c) == UNKNOWN)
+            .map(|c| c.0 as usize);
+        // Every name of a Hardlink gets its file's size back; `finish` credits one again.
+        let mut credited: HashMap<u32, u32> = HashMap::new();
+        let mut identity: HashMap<u32, u64> = HashMap::new();
+        for &(primary, id) in &old.link_ids {
+            identity.insert(primary, id);
+        }
+        for &(other, primary) in &old.hardlink_primary {
+            credited.insert(other, primary);
+            if let Some(&id) = identity.get(&primary) {
+                identity.insert(other, id);
+            }
+        }
+        let mut exact = old.exact_names.iter().peekable();
+        for i in 0..old.len() {
+            let exact_name = exact
+                .next_if(|(id, _)| *id as usize == i)
+                .map(|(_, n)| n.clone());
+            if old.flags[i] & UNREADABLE != 0 && !is(relisted, i) {
+                b.mark_unreadable(i as u64);
+            }
+            if i == 0 || is(left_out, i) || unknown == Some(i) {
+                continue;
+            }
+            let id = i as u32;
+            let (logical, on_disk) = if old.kind[i] == EntryKind::Folder {
+                (0, 0)
+            } else {
+                let from = credited.get(&id).map_or(i, |&p| p as usize);
+                (old.logical[from], old.on_disk[from])
+            };
+            b.add(
+                old.name(EntryId(id)),
+                RawEntry {
+                    key: u64::from(id),
+                    parent: u64::from(old.parent[i]),
+                    name: String::new(),
+                    exact_name,
+                    kind: old.kind[i],
+                    logical,
+                    on_disk,
+                    cloud_placeholder: old.flags[i] & CLOUD != 0,
+                    hardlink: identity.get(&id).copied(),
+                    modified: old.modified[i],
+                },
+            );
+        }
+        b
+    }
+
+    pub fn push(&mut self, mut e: RawEntry) {
+        let name = std::mem::take(&mut e.name);
+        self.add(&name, e);
+    }
+
+    /// `e.name` is not looked at.
+    fn add(&mut self, name: &str, e: RawEntry) {
         // Leave room for the root and a possible orphan folder.
         if self.tree.len() + 2 >= NONE as usize {
             self.too_many = true;
@@ -117,7 +187,7 @@ impl TreeBuilder {
         } else {
             (e.on_disk, 0)
         };
-        let id = self.tree.add(&e.name, e.kind, NONE, e.logical, on_disk);
+        let id = self.tree.add(name, e.kind, NONE, e.logical, on_disk);
         self.tree.flags[id as usize] = flags;
         self.tree.modified[id as usize] = e.modified;
         if let Some(exact) = e.exact_name {
@@ -182,7 +252,7 @@ impl TreeBuilder {
         let groups = links
             .chunk_by(|a, b| a.0 == b.0)
             .filter(|g| g.len() > 1)
-            .map(|g| g.iter().map(|&(_, id)| id).collect::<Vec<u32>>())
+            .map(|g| (g[0].0, g.iter().map(|&(_, id)| id).collect::<Vec<u32>>()))
             .collect::<Vec<_>>();
         drop(links);
         tree.credit_hardlinks(groups.into_iter());
@@ -268,6 +338,9 @@ pub struct Tree {
     pub(crate) modified: Vec<u32>,
     /// (other name, primary name) for every Hardlink that is not credited with the size, sorted.
     pub(crate) hardlink_primary: Vec<(u32, u32)>,
+    /// (primary name, file identity) for every group of Hardlinks, sorted. Lets a later
+    /// Scan of only what changed tell which files belong to a group.
+    pub(crate) link_ids: Vec<(u32, u64)>,
     /// (Entry, exact UTF-16 name) for the rare names that are not valid Unicode, sorted.
     pub(crate) exact_names: Vec<(u32, Vec<u16>)>,
 }
@@ -290,6 +363,7 @@ impl Tree {
             flags: Vec::with_capacity(n),
             modified: Vec::with_capacity(n),
             hardlink_primary: Vec::new(),
+            link_ids: Vec::new(),
         }
     }
 
@@ -349,14 +423,15 @@ impl Tree {
 
     /// For each group of Hardlinks, keep the size on the alphabetically first path
     /// (case-insensitive) and zero the others so the file is counted once.
-    fn credit_hardlinks(&mut self, groups: impl Iterator<Item = Vec<u32>>) {
-        for group in groups {
+    fn credit_hardlinks(&mut self, groups: impl Iterator<Item = (u64, Vec<u32>)>) {
+        for (identity, group) in groups {
             let mut by_path: Vec<(String, u32)> = group
                 .into_iter()
                 .map(|id| (self.path(EntryId(id)).to_lowercase(), id))
                 .collect();
             by_path.sort();
             let primary = by_path[0].1;
+            self.link_ids.push((primary, identity));
             for &(_, other) in &by_path[1..] {
                 let o = other as usize;
                 self.logical[o] = 0;
@@ -366,6 +441,7 @@ impl Tree {
             }
         }
         self.hardlink_primary.sort_unstable();
+        self.link_ids.sort_unstable();
     }
 
     pub(crate) fn mark_reachable(&self, from: u32, seen: &mut [bool]) {
@@ -578,6 +654,15 @@ impl Tree {
                 .push((map[other as usize], map[credited as usize]));
         }
         t.hardlink_primary.sort_unstable();
+        t.link_ids = self
+            .link_ids
+            .iter()
+            .filter_map(|&(p, id)| {
+                let now = if gone[p as usize] { *heir.get(&p)? } else { p };
+                Some((map[now as usize], id))
+            })
+            .collect();
+        t.link_ids.sort_unstable();
         t.exact_names = self
             .exact_names
             .iter()
@@ -693,6 +778,11 @@ impl Tree {
             .binary_search_by_key(&id.0, |&(o, _)| o)
             .ok()?;
         Some(EntryId(self.hardlink_primary[i].1))
+    }
+
+    /// The file identities ([`RawEntry::hardlink`]) that have several names in this Tree.
+    pub fn hardlink_identities(&self) -> impl Iterator<Item = u64> + '_ {
+        self.link_ids.iter().map(|&(_, id)| id)
     }
 
     pub fn file_count(&self, id: EntryId) -> u64 {

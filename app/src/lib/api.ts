@@ -71,8 +71,10 @@ export interface ScanSummary {
   driveFree: number | null;
   skippedTotal: number;
   elapsedMs: number;
-  /** "fast": read the MFT directly; "walk": listed every folder; "saved": opened from a saved scan. */
-  mode: "fast" | "walk" | "saved";
+  /** "fast": read the MFT directly; "walk": listed every folder; "update": listed only folders that changed; "saved": opened from a saved scan. */
+  mode: "fast" | "walk" | "update" | "saved";
+  /** Folders an "update" listed again. */
+  changedFolders: number;
   /** Why a Fast Scan was not used, when one was wanted. */
   note: string | null;
   damagedRecords: number;
@@ -103,7 +105,8 @@ export interface PreviewRow {
 export const ROW_LIMIT = 200;
 
 export const drives = () => invoke<Drive[]>("drives");
-export const scan = (path: string) => invoke<ScanSummary>("scan", { path });
+/** `full`: read everything, even if only what changed since the current scan would do. */
+export const scan = (path: string, full = false) => invoke<ScanSummary>("scan", { path, full });
 export const cancelScan = () => invoke<void>("cancel_scan");
 export const children = (id: number, by: SizeMode, limit = ROW_LIMIT) =>
   invoke<Listing>("children", { id, by, limit });

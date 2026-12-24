@@ -182,6 +182,10 @@ fn a_folder_that_cannot_be_scanned_gives_a_clear_error() -> Result<(), Box<dyn s
 
 #[test]
 fn fast_scan_without_admin_rights_says_so() -> Result<(), Box<dyn std::error::Error>> {
+    if scan_ntfs::is_elevated() {
+        eprintln!("skipped: these tests are running with admin rights");
+        return Ok(());
+    }
     let r = Scanner::start(&exe(), Launch::Normal)?.scan(
         Path::new(r"C:\"),
         Mode::Fast,

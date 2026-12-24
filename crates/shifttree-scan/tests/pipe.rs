@@ -86,6 +86,12 @@ fn only_the_current_user_is_allowed_on_the_pipe() -> Result<(), Box<dyn std::err
     let server = PipeServer::create()?;
     let sddl = server.access_rules()?;
     let me = shifttree_scan::pipe::current_user_sid()?;
+    // SDDL has a short name for the built-in Administrator account.
+    let me = if me.ends_with("-500") {
+        "LA".into()
+    } else {
+        me
+    };
     // Protected DACL (nothing inherited) with exactly one allow rule, for this user.
     // 0x12019f = FILE_GENERIC_READ | FILE_GENERIC_WRITE: no delete, no changing permissions.
     assert_eq!(sddl, format!("D:P(A;;0x12019f;;;{me})"), "{sddl}");

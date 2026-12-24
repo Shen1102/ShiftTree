@@ -25,7 +25,7 @@ pub(crate) enum ListError {
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const BUFFER: usize = 64 * 1024;
 
-struct Handle(HANDLE);
+pub(crate) struct Handle(pub HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -85,7 +85,7 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<Listed>, ListError> {
 /// The `\\?\` form of `dir`, which Windows accepts beyond the 260-character
 /// MAX_PATH limit. The path is made absolute and normalised first, because the
 /// verbatim form disables all of Windows' own path parsing (`/`, `.`, `..`).
-fn verbatim(dir: &Path) -> std::io::Result<Vec<u16>> {
+pub(crate) fn verbatim(dir: &Path) -> std::io::Result<Vec<u16>> {
     const BS: u16 = b'\\' as u16;
     let wide = |p: &Path| p.as_os_str().encode_wide().collect::<Vec<u16>>();
     let is = |w: &[u16], prefix: &str| w.starts_with(&prefix.encode_utf16().collect::<Vec<_>>());
@@ -232,7 +232,7 @@ pub(crate) fn volume_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// The root of the Volume holding `path`, e.g. `D:\`, without the trailing NUL.
-fn volume_path(path: &Path) -> Option<Vec<u16>> {
+pub(crate) fn volume_path(path: &Path) -> Option<Vec<u16>> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut volume = [0u16; 1024];
     // SAFETY: both buffers are valid for the lengths passed and outlive the call.
@@ -327,7 +327,7 @@ pub(crate) fn compressed_size(path: &Path) -> Option<u64> {
     compressed_size_wide(&wide)
 }
 
-fn as_bytes(buf: &[u64]) -> &[u8] {
+pub(crate) fn as_bytes(buf: &[u64]) -> &[u8] {
     // SAFETY: u8 has no alignment or validity requirements; the length is in bytes.
     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), std::mem::size_of_val(buf)) }
 }

@@ -8,3 +8,13 @@ pub mod client;
 #[cfg(windows)]
 pub mod pipe;
 pub mod protocol;
+
+/// Why a folder could not be read, in a few plain words.
+pub fn reason_text(e: &std::io::Error) -> String {
+    match (e.kind(), e.raw_os_error()) {
+        (std::io::ErrorKind::PermissionDenied, _) | (_, Some(5)) => "access denied".into(),
+        (_, Some(32 | 33)) => "in use by another program".into(),
+        (std::io::ErrorKind::NotFound, _) => "removed during the scan".into(),
+        _ => e.to_string(),
+    }
+}

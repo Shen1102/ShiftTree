@@ -5,6 +5,8 @@
 //! (`GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)`) that returns names,
 //! sizes, attributes and file IDs together, so no file is opened individually.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -12,7 +14,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use shifttree_core::{EntryKind, RawEntry, Tree, TreeBuilder, TreeError};
 
+#[cfg(windows)]
+mod journal;
 mod preview;
+#[cfg(windows)]
+pub mod update;
 #[cfg(windows)]
 mod win;
 
@@ -127,7 +133,18 @@ pub fn walk(root: &Path, opts: &WalkOptions) -> Result<WalkResult, WalkError> {
         source,
     })?;
 
-    let pool = rayon::ThreadPoolBuilder::new()
+    let pool = pool(root, opts)?;
+    let volume = root.to_string_lossy().trim_end_matches('\\').to_string();
+    // Each folder's listing goes straight into the builder: no second copy of the Scan.
+    let builder = TreeBuilder::new(volume, ROOT_KEY);
+    let state = State::new(root, opts, builder, ROOT_KEY + 1);
+    let none = HashMap::new();
+    pool.scope(|s| state.add_listing(s, root.to_path_buf(), ROOT_KEY, first, None, &none));
+    state.finish()
+}
+
+fn pool(root: &Path, opts: &WalkOptions) -> Result<rayon::ThreadPool, WalkError> {
+    rayon::ThreadPoolBuilder::new()
         .num_threads(match opts.threads {
             0 => auto_threads(
                 std::thread::available_parallelism().map_or(4, |n| n.get()),
@@ -136,41 +153,7 @@ pub fn walk(root: &Path, opts: &WalkOptions) -> Result<WalkResult, WalkError> {
             n => n,
         })
         .build()
-        .map_err(|e| WalkError::Threads(e.to_string()))?;
-
-    let volume = root.to_string_lossy().trim_end_matches('\\').to_string();
-    let fs = file_system(root);
-    let state = State {
-        fs,
-        resident_check: if fs == FileSystem::Ntfs {
-            cluster_size(root)
-        } else {
-            None
-        },
-        next_key: AtomicU64::new(ROOT_KEY + 1),
-        // Each folder's listing goes straight into the builder: no second copy of the Scan.
-        builder: Mutex::new(TreeBuilder::new(volume, ROOT_KEY)),
-        skipped: Mutex::new(Vec::new()),
-        cancel: &opts.cancel,
-        progress: &opts.progress,
-        preview: opts.preview.as_deref(),
-    };
-    pool.scope(|s| state.add_listing(s, root.to_path_buf(), ROOT_KEY, first, None));
-
-    if opts.cancel.load(Ordering::Relaxed) {
-        return Err(WalkError::Cancelled);
-    }
-    let builder = state
-        .builder
-        .into_inner()
-        .unwrap_or_else(|p| p.into_inner());
-    Ok(WalkResult {
-        tree: builder.finish()?,
-        skipped: state
-            .skipped
-            .into_inner()
-            .unwrap_or_else(|p| p.into_inner()),
-    })
+        .map_err(|e| WalkError::Threads(e.to_string()))
 }
 
 struct State<'a> {
@@ -186,11 +169,41 @@ struct State<'a> {
     preview: Option<&'a LivePreview>,
 }
 
-impl State<'_> {
+impl<'a> State<'a> {
+    /// `next_key` is the first Scanner key not used in `builder` yet.
+    fn new(root: &Path, opts: &'a WalkOptions, builder: TreeBuilder, next_key: u64) -> Self {
+        let fs = file_system(root);
+        State {
+            fs,
+            resident_check: if fs == FileSystem::Ntfs {
+                cluster_size(root)
+            } else {
+                None
+            },
+            next_key: AtomicU64::new(next_key),
+            builder: Mutex::new(builder),
+            skipped: Mutex::new(Vec::new()),
+            cancel: &opts.cancel,
+            progress: &opts.progress,
+            preview: opts.preview.as_deref(),
+        }
+    }
+
+    fn finish(self) -> Result<WalkResult, WalkError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(WalkError::Cancelled);
+        }
+        let builder = self.builder.into_inner().unwrap_or_else(|p| p.into_inner());
+        Ok(WalkResult {
+            tree: builder.finish()?,
+            skipped: self.skipped.into_inner().unwrap_or_else(|p| p.into_inner()),
+        })
+    }
+
     fn visit<'s>(&'s self, s: &rayon::Scope<'s>, dir: PathBuf, key: u64, bucket: Bucket) {
         if !self.cancel.load(Ordering::Relaxed) {
             match list(&dir) {
-                Ok(items) => self.add_listing(s, dir, key, items, Some(bucket)),
+                Ok(items) => self.add_listing(s, dir, key, items, Some(bucket), &HashMap::new()),
                 Err(reason) => {
                     lock(&self.builder).mark_unreadable(key);
                     lock(&self.skipped).push(Skipped { path: dir, reason });
@@ -210,6 +223,8 @@ impl State<'_> {
         items: Vec<Listed>,
         // None for the scanned root itself, whose folders each start a bucket.
         bucket: Option<Bucket>,
+        // Folders whose contents the builder already has, and under which key.
+        known: &HashMap<OsString, u64>,
     ) {
         if bucket.is_none()
             && let Some(p) = self.preview
@@ -224,7 +239,8 @@ impl State<'_> {
         let mut next_folder: Bucket = LOOSE + 1;
         let mut batch = Vec::with_capacity(items.len());
         for item in items {
-            let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+            let have = known.get(&item.name).copied().filter(|_| item.is_dir);
+            let key = have.unwrap_or_else(|| self.next_key.fetch_add(1, Ordering::Relaxed));
             let b = match bucket {
                 Some(b) => b,
                 None if item.is_dir => {
@@ -234,7 +250,7 @@ impl State<'_> {
                 None => LOOSE,
             };
             let (descend, cloud) = classify(item.is_dir, item.attributes, item.reparse_tag);
-            if descend {
+            if descend && have.is_none() {
                 let child = dir.join(&item.name);
                 if let Some(p) = self.preview {
                     p.open(b);

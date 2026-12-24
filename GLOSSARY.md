@@ -16,6 +16,10 @@ _Avoid_: Index, crawl
 A Scan that reads the NTFS Master File Table directly; requires admin rights and an NTFS Volume.
 _Avoid_: MFT mode, admin scan
 
+**Instant Rescan**:
+A rescan after a Walk Scan that reads only the folders that changed since; the result is the same as a new Walk Scan.
+_Avoid_: refresh, incremental scan
+
 **Walk Scan**:
 A Scan that enumerates folders through the normal file APIs; works without admin and on any file system.
 _Avoid_: Slow scan, fallback scan

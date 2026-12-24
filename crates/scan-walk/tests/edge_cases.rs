@@ -116,6 +116,10 @@ fn wof_compressed_files_show_their_real_size_on_disk() -> Result<(), Box<dyn std
         .map(|s| s.chars().filter(char::is_ascii_digit).collect::<String>())
         .ok_or("compact gave no size")?
         .parse()?;
+    if stored == 0 {
+        eprintln!("skipped: this Windows does not store files that way: {text}");
+        return Ok(());
+    }
 
     let t = walk(dir.path(), &WalkOptions::default())?.tree;
     let f = t

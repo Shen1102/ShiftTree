@@ -113,9 +113,10 @@ fn a_version_3_snapshot_still_opens_with_nothing_marked() -> Result<(), Box<dyn 
     };
     let mut bytes = Vec::new();
     snap.write_to(&mut bytes)?;
-    // A version 3 body is version 5's without the modified times at the end.
+    // A version 3 body is version 6's without the modified times and the (empty)
+    // table of hardlink identities at the end.
     let (body, _) = fuzz::body_of(&bytes);
-    let v3 = fuzz::file_of(&body[..body.len() - 4 * snap.tree.len()], 3);
+    let v3 = fuzz::file_of(&body[..body.len() - 4 * snap.tree.len() - 4], 3);
     let back = Snapshot::read_from(v3.as_slice())?;
     assert!(!back.tree.is_incomplete(back.tree.root()));
     assert_eq!(back.tree.len(), snap.tree.len());

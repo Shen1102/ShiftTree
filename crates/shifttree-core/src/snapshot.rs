@@ -15,6 +15,7 @@
 //!   each group in display order, version 3 and later; older versions re-sort on load
 //! · modified u32×n (Unix seconds, 0 unknown; a folder's is the newest inside it),
 //!   version 5 and later; older versions load as unknown
+//! · hardlink identities (u32 m + (u32 primary, u64 identity)×m), version 6 and later
 //!
 //! kind/flags: 0x80 folder · 0x01 Cloud Placeholder · 0x02 Unreadable and 0x04
 //! Incomplete (version 4 and later; earlier versions never set them)
@@ -24,7 +25,7 @@ use std::io::{Read, Write};
 use crate::tree::{CLOUD, EntryKind, INCOMPLETE, NONE, Tree, UNREADABLE};
 
 const MAGIC: &[u8; 8] = b"SHFTSNAP";
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
 const FOLDER_BIT: u8 = 0x80;
 /// Refuse to decompress more than this, so a damaged file cannot exhaust memory.
 const MAX_BODY: u64 = 16 << 30;
@@ -112,6 +113,11 @@ impl Snapshot {
         }
         write_u32s(&mut z, &order)?;
         write_u32s(&mut z, &t.modified)?;
+        z.write_all(&(t.link_ids.len() as u32).to_le_bytes())?;
+        for &(primary, identity) in &t.link_ids {
+            z.write_all(&primary.to_le_bytes())?;
+            z.write_all(&identity.to_le_bytes())?;
+        }
         z.finish()?.flush()?;
         Ok(())
     }
@@ -204,6 +210,12 @@ fn decode_body(body: &[u8], version: u16) -> Result<Snapshot, SnapshotError> {
         None
     };
     let modified = if version >= 5 { Some(c.u32s(n)?) } else { None };
+    let mut link_ids = Vec::new();
+    if version >= 6 {
+        for _ in 0..c.u32()? {
+            link_ids.push((c.u32()?, c.u64()?));
+        }
+    }
     if !c.0.is_empty() {
         return Err(SnapshotError::Corrupt("trailing data"));
     }
@@ -270,6 +282,12 @@ fn decode_body(body: &[u8], version: u16) -> Result<Snapshot, SnapshotError> {
         return Err(SnapshotError::Corrupt("hardlink table"));
     }
     tree.hardlink_primary = hardlink_primary;
+    if !link_ids.windows(2).all(|w| w[0].0 < w[1].0)
+        || link_ids.iter().any(|&(p, _)| p as usize >= n)
+    {
+        return Err(SnapshotError::Corrupt("hardlink identities"));
+    }
+    tree.link_ids = link_ids;
     if !exact_names.windows(2).all(|w| w[0].0 < w[1].0)
         || exact_names.iter().any(|&(id, _)| id as usize >= n)
     {

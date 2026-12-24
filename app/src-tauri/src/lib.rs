@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
 use scan_walk::RowKind;
+use scan_walk::update::{Position, UpdateError};
 use serde::{Deserialize, Serialize};
 use shifttree_core::{EntryId, SizeKind, Tree};
 use shifttree_scan::client::{Launch, Outcome, ScanError, Scanner, Update};
-use shifttree_scan::protocol::Mode;
+use shifttree_scan::protocol::{Mode, SkippedItem};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -30,6 +31,8 @@ struct AppState {
     admin: Arc<Mutex<Option<Scanner>>>,
     /// The user said no to UAC; don't ask again until the app restarts.
     admin_declined: Arc<AtomicBool>,
+    /// Set while the current Tree is from a Walk Scan that can be brought up to date.
+    walked: Mutex<Option<Walked>>,
     /// The Cleanup Rules and Protected Paths, looked up once.
     /// Looked up again at the start of each Scan, so edits to `rules.toml` count.
     rules: Mutex<Option<Rules>>,
@@ -48,6 +51,14 @@ struct AppState {
     dupes_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// The cancel switch of a delete in progress.
     delete_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+/// What an Instant Rescan of the current Tree needs (docs/adr/0010).
+struct Walked {
+    path: String,
+    since: Position,
+    /// Folders that could not be read, with why.
+    skipped: Vec<SkippedItem>,
 }
 
 type Found = Arc<Vec<rules::Suggestion>>;
@@ -184,8 +195,11 @@ struct ScanSummary {
     drive_free: Option<u64>,
     skipped_total: usize,
     elapsed_ms: u64,
-    /// `fast` (read the MFT), `walk` (listed every folder) or `saved` (opened from a saved Scan).
+    /// `fast` (read the MFT), `walk` (listed every folder), `update` (listed only the
+    /// folders that changed) or `saved` (opened from a saved Scan).
     mode: &'static str,
+    /// Folders an `update` listed again.
+    changed_folders: usize,
     /// Why a Fast Scan was not used, when one was wanted.
     note: Option<String>,
     /// MFT records a Fast Scan had to skip.
@@ -213,6 +227,7 @@ async fn scan(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
+    full: bool,
 ) -> Result<ScanSummary, String> {
     let app2 = app.clone();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -231,6 +246,13 @@ async fn scan(
         drives::is_drive_root(&path) && drives::file_system(&path).as_deref() == Some("NTFS");
     let admin = state.admin.clone();
     let declined = state.admin_declined.clone();
+    // The current Tree, if it is a Walk Scan of the same place: an Instant Rescan reads
+    // only what changed since. If that can't be done, a normal Scan follows.
+    let last = lock(&state.walked)
+        .take()
+        .filter(|w| !full && w.path == path)
+        .zip(lock(&state.tree).clone());
+    let scanned = path.clone();
 
     // Scans run in a separate Scanner process (docs/adr/0003): if one crashes,
     // this window keeps working and keeps the last good Scan.
@@ -266,23 +288,53 @@ async fn scan(
             }
         };
         let mut note = None;
+        if let Some((walked, tree)) = last {
+            match instant_rescan(&tree, &root, &walked, &cancel) {
+                Ok((r, since, folders)) => {
+                    return Ok(Ran {
+                        result: r,
+                        mode: "update",
+                        note: None,
+                        since: Some(since),
+                        folders,
+                    });
+                }
+                Err(UpdateError::Cancelled) => return Err(ScanError::Cancelled),
+                Err(UpdateError::NeedsFullScan(_)) => {}
+            }
+        }
         if wants_fast {
             match fast_scan(&exe, &admin, &declined, &root, &cancel, progress) {
-                Ok(r) => return Ok((r, "fast", None)),
+                Ok(r) => {
+                    return Ok(Ran {
+                        result: r,
+                        mode: "fast",
+                        note: None,
+                        since: None,
+                        folders: 0,
+                    });
+                }
                 Err(ScanError::Cancelled) => return Err(ScanError::Cancelled),
                 Err(e) => note = Some(fallback_note(&e)),
             }
         }
+        let since = Position::now(&root);
         let mut scanner = Scanner::start(&exe, Launch::Normal)?;
-        let r = scanner.scan(&root, Mode::Walk, 0, PREVIEW_MS, &cancel, progress)?;
-        Ok((r, "walk", note))
+        Ok(Ran {
+            result: scanner.scan(&root, Mode::Walk, 0, PREVIEW_MS, &cancel, progress)?,
+            mode: "walk",
+            note,
+            since,
+            folders: 0,
+        })
     })
     .await;
-    let (result, mode, note) = match result {
+    let ran = match result {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => return Err(e.to_string()),
         Err(e) => return Err(format!("The scan stopped unexpectedly: {e}")),
     };
+    let result = ran.result;
     let t = result.tree;
     let root = t.root();
     let drive = drives::is_drive_root(&path)
@@ -316,13 +368,19 @@ async fn scan(
         drive_free: drive.as_ref().map(|d| d.free),
         skipped_total: result.skipped_total as usize,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        mode,
-        note,
+        mode: ran.mode,
+        changed_folders: ran.folders,
+        note: ran.note,
         damaged_records: result.damaged_records,
         saved_at: None,
     };
     let t = Arc::new(t);
     *lock(&state.tree) = Some(t.clone());
+    *lock(&state.walked) = ran.since.map(|since| Walked {
+        path: scanned,
+        since,
+        skipped: result.skipped,
+    });
     match store_of(&state) {
         Ok(store) => {
             std::thread::spawn(move || save_and_compare(&app2, &store, &t));
@@ -338,6 +396,61 @@ async fn scan(
         }
     }
     Ok(summary)
+}
+
+/// How a Scan went.
+struct Ran {
+    result: Outcome,
+    mode: &'static str,
+    note: Option<String>,
+    /// For the next Instant Rescan, where one is possible.
+    since: Option<Position>,
+    /// Folders an Instant Rescan listed again.
+    folders: usize,
+}
+
+/// Brings `tree` up to date from what changed since it was scanned. Runs in the app, not
+/// the Scanner: handing the Tree over both ways would take longer than the work itself.
+fn instant_rescan(
+    tree: &Tree,
+    root: &std::path::Path,
+    walked: &Walked,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Outcome, Position, usize), UpdateError> {
+    let opts = scan_walk::WalkOptions {
+        cancel: cancel.clone(),
+        ..Default::default()
+    };
+    let u = scan_walk::update::update(tree, root, &walked.since, &opts)?;
+    let mut t = u.tree;
+    let fresh = u.skipped.into_iter().map(|s| SkippedItem {
+        path: s.path,
+        reason: shifttree_scan::reason_text(&s.reason),
+    });
+    let mut skipped: Vec<SkippedItem> = fresh.collect();
+    // Those from before that are still there and still can't be read.
+    for s in &walked.skipped {
+        let still = view::find(&t, &s.path.to_string_lossy());
+        if still.is_some_and(|e| t.is_unreadable(e)) && skipped.iter().all(|n| n.path != s.path) {
+            skipped.push(s.clone());
+        }
+    }
+    let unreadable = (0..t.len() as u32)
+        .filter_map(|i| t.entry(i))
+        .filter(|&e| t.is_unreadable(e))
+        .count();
+    if drives::is_drive_root(&walked.path)
+        && let Some((total, free)) = scan_walk::sys::volume_space(root)
+    {
+        t.add_unknown(total.saturating_sub(free));
+    }
+    let outcome = Outcome {
+        tree: t,
+        skipped,
+        skipped_total: unreadable as u64,
+        damaged_records: 0,
+    };
+    Ok((outcome, u.position, u.folders))
 }
 
 /// Whether a Scan was saved, for a quiet line on the page.
@@ -499,10 +612,12 @@ async fn open_saved(
         skipped_total: 0,
         elapsed_ms: started.elapsed().as_millis() as u64,
         mode: "saved",
+        changed_folders: 0,
         note: None,
         damaged_records: 0,
         saved_at: Some(snap.taken_at),
     };
+    *lock(&state.walked) = None;
     *lock(&state.tree) = Some(Arc::new(t));
     Ok(summary)
 }
@@ -1585,5 +1700,59 @@ pub fn run() {
     if let Err(e) = app {
         eprintln!("ShiftTree could not start: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_instant_rescan_keeps_what_is_known_of_unreadable_folders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        std::fs::create_dir_all(&target)?;
+        let dir = tempfile::tempdir_in(target.canonicalize()?)?;
+        // Without `\\?\\`, as folders are picked in the app.
+        let root = PathBuf::from(dir.path().to_string_lossy().trim_start_matches(r"\\?\"));
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked)?;
+        std::fs::create_dir_all(root.join("open"))?;
+        let icacls = |args: &[&str]| {
+            std::process::Command::new("icacls")
+                .arg(&locked)
+                .args(args)
+                .output()
+        };
+        icacls(&["/deny", "*S-1-1-0:(RD)"])?;
+        let since = Position::now(&root);
+        let scan = scan_walk::walk(&root, &Default::default());
+        std::fs::write(root.join(r"open\new.bin"), [1u8; 5000])?;
+        let rescan = scan.map(|scan| {
+            since.map(|since| {
+                let walked = Walked {
+                    path: root.display().to_string(),
+                    since,
+                    skipped: vec![SkippedItem {
+                        path: locked.clone(),
+                        reason: "access denied".into(),
+                    }],
+                };
+                instant_rescan(&scan.tree, &root, &walked, &Arc::default())
+            })
+        });
+        icacls(&["/remove:d", "*S-1-1-0"])?;
+        let Some(rescan) = rescan? else {
+            eprintln!("skipped: this drive has no change journal");
+            return Ok(());
+        };
+        let (outcome, _, folders) = rescan?;
+        assert_eq!(folders, 1);
+        assert_eq!(outcome.skipped_total, 1);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].path, locked);
+        let t = &outcome.tree;
+        assert_eq!(t.size(t.root(), SizeKind::Logical), 5000);
+        Ok(())
     }
 }

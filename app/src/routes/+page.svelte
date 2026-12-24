@@ -225,7 +225,7 @@
     };
   });
 
-  async function startScan(path: string) {
+  async function startScan(path: string, full = false) {
     error = "";
     scanning = path;
     progress = { entries: 0, elapsedMs: 0, total: 0 };
@@ -238,7 +238,7 @@
     exportNote = "";
     phase = "scanning";
     try {
-      summary = await api.scan(path);
+      summary = await api.scan(path, full);
       expanded.clear();
       showSkipped = false;
       current = await api.children(summary.rootId, mode);
@@ -466,8 +466,10 @@
             ? "Read the drive's file table directly (admin)"
             : summary.mode === "saved"
               ? "Opened from a saved scan; Rescan to see it as it is now"
-              : "Listed every folder one by one"}
-        >{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? `Saved ${formatAgo(summary.savedAt ?? 0)}` : "Walk Scan"}</span>
+              : summary.mode === "update"
+                ? "Listed only the folders that changed since the last scan"
+                : "Listed every folder one by one"}
+        >{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? `Saved ${formatAgo(summary.savedAt ?? 0)}` : summary.mode === "update" ? "Instant Rescan" : "Walk Scan"}</span>
       {/if}
       <div class="segmented" role="radiogroup" aria-label="Size shown">
         <button role="radio" aria-checked={mode === "onDisk"} class:on={mode === "onDisk"} onclick={() => setMode("onDisk")}>Size on disk</button>
@@ -506,7 +508,7 @@
         </span>
       </div>
       <div><span class="big">{formatCount(current.folder.files)}</span><span class="label">files</span></div>
-      <div><span class="big">{formatDuration(summary.elapsedMs)}</span><span class="label">{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? "to open the saved scan" : "Walk Scan"} of {formatCount(summary.entries)} items</span></div>
+      <div><span class="big">{formatDuration(summary.elapsedMs)}</span><span class="label">{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? "to open the saved scan" : summary.mode === "update" ? "Instant Rescan" : "Walk Scan"} of {formatCount(summary.entries)} items{#if summary.mode === "update"}{" · "}{summary.changedFolders === 0 ? "nothing changed" : summary.changedFolders === 1 ? "1 folder changed" : `${formatCount(summary.changedFolders)} folders changed`}{" · "}<button class="link" title="Read every folder again instead" onclick={() => startScan(summary!.path, true)}>Scan everything</button>{/if}</span></div>
     </section>
 
     {#if summary.mode === "saved"}

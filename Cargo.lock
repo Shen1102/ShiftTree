@@ -3000,6 +3000,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tempfile",
  "treemap",
  "windows-sys 0.101.0",
 ]
