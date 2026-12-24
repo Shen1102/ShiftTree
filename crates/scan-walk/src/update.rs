@@ -222,11 +222,9 @@ fn apply_unless(
     let paths: HashSet<PathBuf> = changed.folders.keys().cloned().collect();
     let (found, astray) = locate(old, root, &paths);
     // A changed folder the Tree does not have must be inside one that was read again (it
-    // is new, or just went). NTFS's own folders are never in a Tree.
+    // is new, or just went).
     let read: HashSet<EntryId> = found.iter().filter(|f| f.2).map(|f| f.0).collect();
-    let lost = astray
-        .iter()
-        .find(|(near, path)| !read.contains(near) && !path.starts_with("$Extend"));
+    let lost = astray.iter().find(|(near, _)| !read.contains(near));
     if let Some((near, path)) = lost {
         return Err(full(format!(
             "the last scan did not have {} (only {}), which changed",
@@ -343,6 +341,15 @@ fn unchanged(
     })
 }
 
+/// `path` relative to `root`, if it is inside it and could be in a Tree.
+fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = path.strip_prefix(root).ok()?;
+    // NTFS keeps its own files there, and those deleted while still open. Nobody may list
+    // it, not even an admin, and no Scan has it.
+    let ntfs = root.parent().is_none() && path.starts_with("$Extend");
+    (!ntfs).then(|| path.to_path_buf())
+}
+
 /// The changed folders inside `root`, relative to it.
 pub(crate) fn changed_folders(
     volume: &Volume,
@@ -350,7 +357,7 @@ pub(crate) fn changed_folders(
     relinked: &HashSet<FileId>,
     root: &Path,
 ) -> Result<HashSet<PathBuf>, UpdateError> {
-    let inside = |p: &Path| p.strip_prefix(root).ok().map(Path::to_path_buf);
+    let inside = |p: &Path| inside(root, p);
     let mut found: HashSet<PathBuf> = parents
         .par_iter()
         .filter_map(|&id| match volume.path_of(id) {
@@ -490,5 +497,26 @@ fn merge(
         Ok(r) => Ok((r, folders)),
         Err(WalkError::Cancelled) => Err(UpdateError::Cancelled),
         Err(e) => Err(full(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn folders_only_ntfs_itself_uses_are_left_out() {
+        let of = |root, path| inside(Path::new(root), Path::new(path));
+        let some = |p| Some(PathBuf::from(p));
+        assert_eq!(of(r"\\?\D:\", r"\\?\D:\a\b"), some(r"a\b"));
+        assert_eq!(of(r"\\?\D:\", r"\\?\D:\"), some(""));
+        assert_eq!(of(r"\\?\D:\a", r"\\?\D:\ab"), None);
+        // Files deleted while open wait in there, closed even to admins.
+        assert_eq!(of(r"\\?\D:\", r"\\?\D:\$Extend\$Deleted"), None);
+        assert_eq!(of(r"\\?\D:\", r"\\?\D:\$Extend"), None);
+        // Elsewhere it is a name like any other.
+        assert_eq!(of(r"\\?\D:\a", r"\\?\D:\a\$Extend\x"), some(r"$Extend\x"));
+        assert_eq!(of(r"\\?\D:\", r"\\?\D:\a\$Extend"), some(r"a\$Extend"));
     }
 }
