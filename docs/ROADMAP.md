@@ -19,7 +19,7 @@ From [research/feature-adoption.md](research/feature-adoption.md) Phase 0: long 
 - ✅ Instant Rescan from the USN journal: Rescan reads only the folders that changed, after a Walk Scan or a Fast Scan ([ADR 0010](adr/0010-instant-rescan-from-the-change-journal.md)). With Live on, the results update by themselves while the window is open ([ADR 0011](adr/0011-live-update-in-two-steps.md))
 - ✅ Sunburst view: chosen in the ⋯ menu instead of the treemap; up to 8 rings, folders coloured by the File Type that fills most of them, names along the arcs, animated opening, a click on the centre goes up
 - ✅ CSV / JSON export (Export… in the app for the folder in view, items of 1 MB and up) and `shifttree-cli` (Walk Scans; lists the biggest items, exports everything or from a size up; exit code 3 when some folders could not be read)
-- Network-share tuning, ReFS / exFAT polish
+- ◐ Other drives: network shares are read with 16 threads, file systems and servers that don't know the best way to list a folder still get exact sizes, and a mapped drive no longer shows the rest of the server's disk as Unknown. exFAT, FAT32 and ReFS are tested on virtual disks by the GitHub check; still to try on a real NAS
 - ✅ Releases built by GitHub Actions: every push runs all checks; a version tag builds the installer and a no-install zip into a draft GitHub Release. Not code-signed yet
 
 ## Quality bar

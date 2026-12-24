@@ -4,12 +4,15 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, HANDLE,
+    CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdExtdDirectoryInfo,
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_ID_BOTH_DIR_INFO,
+    FILE_ID_EXTD_DIR_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdExtdDirectoryInfo,
     FileIdExtdDirectoryRestartInfo, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDiskFreeSpaceW,
     GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW, OPEN_EXISTING,
 };
@@ -84,7 +87,71 @@ pub(crate) fn enable_backup_privilege() -> std::io::Result<()> {
     Ok(())
 }
 
+/// One of the ways to ask for a folder's contents, and where its records keep what.
+struct Class {
+    first: FILE_INFO_BY_HANDLE_CLASS,
+    next: FILE_INFO_BY_HANDLE_CLASS,
+    name: usize,
+    name_len: usize,
+    attributes: usize,
+    logical: usize,
+    on_disk: usize,
+    modified: usize,
+    /// Means something only for reparse points.
+    reparse_tag: usize,
+    /// Where the ID is, and whether it has 128 bits rather than 64.
+    id: Option<(usize, bool)>,
+}
+
+macro_rules! class {
+    ($info:ident, $first:ident, $next:ident, $tag:ident, $id:expr) => {
+        Class {
+            first: $first,
+            next: $next,
+            name: std::mem::offset_of!($info, FileName),
+            name_len: std::mem::offset_of!($info, FileNameLength),
+            attributes: std::mem::offset_of!($info, FileAttributes),
+            logical: std::mem::offset_of!($info, EndOfFile),
+            on_disk: std::mem::offset_of!($info, AllocationSize),
+            modified: std::mem::offset_of!($info, LastWriteTime),
+            reparse_tag: std::mem::offset_of!($info, $tag),
+            id: $id,
+        }
+    };
+}
+
+/// Best first. FAT, exFAT and older servers don't know the first, but the last one is
+/// known everywhere. The older two keep a reparse point's tag in place of `EaSize`.
+static CLASSES: [Class; 3] = [
+    class!(
+        FILE_ID_EXTD_DIR_INFO,
+        FileIdExtdDirectoryRestartInfo,
+        FileIdExtdDirectoryInfo,
+        ReparsePointTag,
+        Some((std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileId), true))
+    ),
+    class!(
+        FILE_ID_BOTH_DIR_INFO,
+        FileIdBothDirectoryRestartInfo,
+        FileIdBothDirectoryInfo,
+        EaSize,
+        Some((std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileId), false))
+    ),
+    class!(
+        FILE_FULL_DIR_INFO,
+        FileFullDirectoryRestartInfo,
+        FileFullDirectoryInfo,
+        EaSize,
+        None
+    ),
+];
+
 pub(crate) fn list(dir: &Path) -> Result<Vec<Listed>, ListError> {
+    list_with(dir, &CLASSES)
+}
+
+/// `classes`: the first one that the file system knows is used.
+fn list_with(dir: &Path, classes: &[Class]) -> Result<Vec<Listed>, ListError> {
     let mut wide = verbatim(dir).map_err(ListError::Io)?;
     wide.push(0);
     // SAFETY: `wide` is NUL-terminated and outlives the call.
@@ -107,28 +174,38 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<Listed>, ListError> {
     // u64 elements keep the buffer 8-byte aligned, as the records require.
     let mut buf = vec![0u64; BUFFER / 8];
     let mut out = Vec::new();
-    let mut class = FileIdExtdDirectoryRestartInfo;
+    let mut classes = classes.iter();
+    let mut class = classes.next().ok_or(ListError::Unsupported)?;
+    let mut ask = class.first;
     loop {
         // SAFETY: the buffer is valid for BUFFER bytes for the duration of the call.
         let ok = unsafe {
-            GetFileInformationByHandleEx(h.0, class, buf.as_mut_ptr().cast(), BUFFER as u32)
+            GetFileInformationByHandleEx(h.0, ask, buf.as_mut_ptr().cast(), BUFFER as u32)
         };
         if ok == 0 {
             // SAFETY: no other call intervenes since GetFileInformationByHandleEx.
             let err = unsafe { GetLastError() };
-            return match err {
+            match err {
                 ERROR_NO_MORE_FILES => {
                     fix_externally_stored_sizes(&wide, &mut out);
-                    Ok(out)
+                    return Ok(out);
                 }
-                ERROR_INVALID_PARAMETER if class == FileIdExtdDirectoryRestartInfo => {
-                    Err(ListError::Unsupported)
+                ERROR_INVALID_PARAMETER
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_LEVEL
+                | ERROR_INVALID_FUNCTION
+                | ERROR_CALL_NOT_IMPLEMENTED
+                    if ask == class.first =>
+                {
+                    class = classes.next().ok_or(ListError::Unsupported)?;
+                    ask = class.first;
+                    continue;
                 }
-                _ => Err(ListError::Io(std::io::Error::from_raw_os_error(err as i32))),
-            };
+                _ => return Err(ListError::Io(std::io::Error::from_raw_os_error(err as i32))),
+            }
         }
-        class = FileIdExtdDirectoryInfo;
-        parse(as_bytes(&buf), &mut out).map_err(ListError::Io)?;
+        ask = class.next;
+        parse(as_bytes(&buf), class, &mut out).map_err(ListError::Io)?;
     }
 }
 
@@ -322,8 +399,6 @@ pub(crate) fn file_system_name(path: &Path) -> Option<String> {
     Some(String::from_utf16_lossy(&fs[..len]))
 }
 
-/// Larger than any file whose data can live inside its MFT record.
-const MAX_RESIDENT: u64 = 1024;
 const CLOUD_ATTRIBUTES: u32 = 0x40_0000 | 0x4_0000 | 0x1000;
 
 /// Files whose data is stored outside the normal stream (WOF / CompactOS
@@ -335,7 +410,7 @@ fn fix_externally_stored_sizes(dir_nul: &[u16], items: &mut [Listed]) {
     for item in items.iter_mut() {
         if item.is_dir
             || item.on_disk != 0
-            || item.logical <= MAX_RESIDENT
+            || item.logical <= crate::MAX_RESIDENT
             || item.attributes & CLOUD_ATTRIBUTES != 0
         {
             continue;
@@ -382,9 +457,9 @@ pub(crate) fn as_bytes(buf: &[u64]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), std::mem::size_of_val(buf)) }
 }
 
-/// Reads the chain of FILE_ID_EXTD_DIR_INFO records, checking every offset and length.
-fn parse(bytes: &[u8], out: &mut Vec<Listed>) -> std::io::Result<()> {
-    let header = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+/// Reads the chain of records, checking every offset and length.
+fn parse(bytes: &[u8], class: &Class, out: &mut Vec<Listed>) -> std::io::Result<()> {
+    let header = class.name;
     let bad = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -403,8 +478,8 @@ fn parse(bytes: &[u8], out: &mut Vec<Listed>) -> std::io::Result<()> {
             a.copy_from_slice(&rec[o..o + 8]);
             u64::from_le_bytes(a)
         };
-        let next = u32_at(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset)) as usize;
-        let name_len = u32_at(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)) as usize;
+        let next = u32_at(0) as usize;
+        let name_len = u32_at(class.name_len) as usize;
         let name_bytes = rec.get(header..header + name_len).ok_or_else(bad)?;
         let name: Vec<u16> = name_bytes
             .as_chunks::<2>()
@@ -416,22 +491,23 @@ fn parse(bytes: &[u8], out: &mut Vec<Listed>) -> std::io::Result<()> {
         let name = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&name);
 
         if !dots {
-            let attributes = u32_at(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes));
-            let id_at = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileId);
-            let file_id = (u64_at(id_at), u64_at(id_at + 8));
+            let attributes = u32_at(class.attributes);
+            let file_id = class.id.map_or((0, 0), |(at, long)| {
+                (u64_at(at), if long { u64_at(at + 8) } else { 0 })
+            });
             out.push(Listed {
                 name,
                 is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-                logical: u64_at(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile)),
-                on_disk: u64_at(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, AllocationSize)),
+                logical: u64_at(class.logical),
+                on_disk: u64_at(class.on_disk),
                 attributes,
-                reparse_tag: u32_at(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag)),
+                reparse_tag: if attributes & crate::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    u32_at(class.reparse_tag)
+                } else {
+                    0
+                },
                 file_id: (file_id != (0, 0)).then_some(file_id),
-                modified: crate::unix_seconds(u64_at(std::mem::offset_of!(
-                    FILE_ID_EXTD_DIR_INFO,
-                    LastWriteTime
-                )))
-                .unwrap_or(0),
+                modified: crate::unix_seconds(u64_at(class.modified)).unwrap_or(0),
                 settled: false,
             });
         }
@@ -444,8 +520,51 @@ fn parse(bytes: &[u8], out: &mut Vec<Listed>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::verbatim;
+    use super::{CLASSES, list_with, verbatim};
     use std::path::Path;
+
+    #[test]
+    fn every_way_to_list_a_folder_says_the_same() -> Result<(), Box<dyn std::error::Error>> {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        std::fs::create_dir_all(&target)?;
+        // Not `\\?\` nor `/`, which mklink doesn't take.
+        let target = target.canonicalize()?.display().to_string();
+        let dir = tempfile::tempdir_in(target.trim_start_matches(r"\\?\"))?;
+        let root = dir.path();
+        std::fs::create_dir(root.join("folder"))?;
+        std::fs::write(root.join("tiny"), "x")?;
+        // Enough for several buffers.
+        for i in 0..900 {
+            std::fs::write(
+                root.join(format!("{i} {}.bin", "long name ".repeat(9))),
+                vec![1; i * 9],
+            )?;
+        }
+        let link = root.join("link").display().to_string();
+        let to = root.join("folder").display().to_string();
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &link, &to])
+            .output()?;
+        let of = |n: usize, id: bool| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+            let items = list_with(root, &CLASSES[n..=n]).map_err(|_| format!("class {n}"))?;
+            let mut v: Vec<_> = items
+                .into_iter()
+                .map(|i| {
+                    let same = (i.is_dir, i.logical, i.on_disk, i.attributes, i.reparse_tag);
+                    (i.name, same, i.modified, i.file_id.filter(|_| id))
+                })
+                .collect();
+            v.sort();
+            Ok(v)
+        };
+        let best = of(0, true)?;
+        assert_eq!(best.len(), 903);
+        assert!(best.iter().any(|i| i.1.4 == 0xA000_0003), "no junction");
+        assert_eq!(of(1, true)?, best);
+        assert_eq!(of(2, false)?, of(0, false)?);
+        assert!(list_with(root, &[]).is_err());
+        Ok(())
+    }
 
     fn v(p: &str) -> String {
         verbatim(Path::new(p))

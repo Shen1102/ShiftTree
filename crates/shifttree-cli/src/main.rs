@@ -175,9 +175,9 @@ fn run(args: &Args) -> Result<bool, String> {
         scan_walk::walk(&folder, &scan_walk::WalkOptions::default()).map_err(|e| e.to_string())?;
     let mut tree = scan.tree;
     if folder.parent().is_none()
-        && let Some((total, free)) = scan_walk::sys::volume_space(&folder)
+        && let Some(used) = scan_walk::sys::used_space(&folder)
     {
-        tree.add_unknown(total.saturating_sub(free));
+        tree.add_unknown(used);
     }
     let scanned_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

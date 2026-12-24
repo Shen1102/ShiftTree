@@ -295,11 +295,7 @@ fn unchanged(
     opts: &WalkOptions,
 ) -> bool {
     let state = State::new(root, opts, TreeBuilder::new("", 0), 1);
-    let identity = |i: &Listed| {
-        (!i.is_dir)
-            .then(|| crate::hardlink_identity(state.fs, i.file_id))
-            .flatten()
-    };
+    let identity = |i: &Listed| state.hardlink(i);
     // Whoever has another name in the Tree, or gets one now: all its folders are listed.
     let mut linked: HashSet<u64> = old.hardlink_identities().collect();
     let mut seen = HashSet::new();

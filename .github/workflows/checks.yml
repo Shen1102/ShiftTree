@@ -30,6 +30,21 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # Without a change journal the tests of Instant Rescan skip themselves.
       - run: fsutil usn createjournal m=33554432 a=8388608 $env:GITHUB_WORKSPACE.Substring(0, 2)
+      # Small virtual disks, for the test of other file systems.
+      - run: |
+          $ErrorActionPreference = 'Stop'
+          $disks = @(@('R', 'exfat', 300, 32768), @('S', 'fat32', 300, 4096), @('T', 'refs', 5000, 4096))
+          foreach ($d in $disks) {
+            $letter, $fs, $mb, $unit = $d
+            $lines = "create vdisk file=`"$env:RUNNER_TEMP\$fs.vhdx`" maximum=$mb type=expandable",
+              'attach vdisk', 'create partition primary',
+              "format fs=$fs unit=$unit quick", "assign letter=$letter"
+            Set-Content "$env:RUNNER_TEMP\$fs.txt" $lines
+            diskpart /s "$env:RUNNER_TEMP\$fs.txt"
+            if ($LASTEXITCODE) { throw "diskpart failed for $fs" }
+          }
+          Get-Volume -DriveLetter R, S, T
+          'SHIFTTREE_TEST_DRIVES=R:\;S:\;T:\' >> $env:GITHUB_ENV
       - run: cargo test --locked --workspace --no-fail-fast
 
   ui:

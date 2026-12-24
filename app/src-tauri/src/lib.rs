@@ -261,10 +261,11 @@ async fn scan(
     let exe = scanner_exe()?;
     let root = PathBuf::from(&path);
 
-    // Whole NTFS drives get a Fast Scan from the admin Scanner (docs/adr/0004);
+    // Whole NTFS drives in this computer get a Fast Scan from the admin Scanner (docs/adr/0004);
     // everything else, and any Fast Scan that can't run, gets a Walk Scan.
-    let wants_fast =
-        drives::is_drive_root(&path) && drives::file_system(&path).as_deref() == Some("NTFS");
+    let wants_fast = drives::is_drive_root(&path)
+        && drives::file_system(&path).as_deref() == Some("NTFS")
+        && !scan_walk::sys::is_remote(&root);
     let admin = state.admin.clone();
     let declined = state.admin_declined.clone();
     // The current Tree, if it was scanned from the same place: an Instant Rescan reads
@@ -525,9 +526,9 @@ fn finish_rescan(
         .filter(|&e| t.is_unreadable(e))
         .count();
     if drives::is_drive_root(&walked.path)
-        && let Some((total, free)) = scan_walk::sys::volume_space(root)
+        && let Some(used) = scan_walk::sys::used_space(root)
     {
-        t.add_unknown(total.saturating_sub(free));
+        t.add_unknown(used);
     }
     let outcome = Outcome {
         tree: t,

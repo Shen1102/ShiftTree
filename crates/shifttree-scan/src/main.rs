@@ -287,9 +287,9 @@ mod scanner {
     /// For a whole Volume, account for used space the Scan could not attribute.
     fn add_unknown(path: &std::path::Path, tree: &mut Tree) {
         if is_volume_root(path)
-            && let Some((total, free)) = scan_walk::sys::volume_space(path)
+            && let Some(used) = scan_walk::sys::used_space(path)
         {
-            tree.add_unknown(total.saturating_sub(free));
+            tree.add_unknown(used);
         }
     }
 

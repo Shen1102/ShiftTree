@@ -114,9 +114,19 @@ pub mod sys {
         crate::win::compressed_size(path)
     }
 
-    /// (total, free) bytes of the Volume holding `path`.
-    pub fn volume_space(path: &Path) -> Option<(u64, u64)> {
-        crate::win::volume_space(path)
+    /// The space in use on the drive whose root is `root`, to tell what a Scan of it
+    /// missed. None for a network drive: that may show only one folder of the server's
+    /// disk, but Windows gives the numbers of the whole disk.
+    pub fn used_space(root: &Path) -> Option<u64> {
+        if crate::drive(root).remote {
+            return None;
+        }
+        crate::win::volume_space(root).map(|(total, free)| total.saturating_sub(free))
+    }
+
+    /// Whether `path` is on a network share or a mapped network drive.
+    pub fn is_remote(path: &Path) -> bool {
+        crate::drive(path).remote
     }
 
     /// A Windows FILETIME (100 ns since 1601) as Unix seconds, if after 1970 and
@@ -171,6 +181,8 @@ struct State<'a> {
     /// NTFS cluster size: an allocation that is not a whole number of clusters is
     /// data stored inside the MFT record, which uses no space (ADR 0007).
     resident_check: Option<u64>,
+    /// On a network share: what the server says about the disk behind it may not be so.
+    remote: bool,
     next_key: AtomicU64,
     builder: Mutex<TreeBuilder>,
     skipped: Mutex<Vec<Skipped>>,
@@ -190,6 +202,7 @@ impl<'a> State<'a> {
         let fs = file_system(root);
         State {
             fs,
+            remote: drive(root).remote,
             resident_check: if fs == FileSystem::Ntfs {
                 cluster_size(root)
             } else {
@@ -219,12 +232,20 @@ impl<'a> State<'a> {
 
     /// The Size on Disk an item gets in the Tree.
     fn on_disk(&self, item: &Listed) -> u64 {
-        match self.resident_check {
-            _ if item.is_dir => 0,
-            _ if item.settled => item.on_disk,
-            Some(cluster) if !item.on_disk.is_multiple_of(cluster) => 0,
-            _ => item.on_disk,
+        size_on_disk(item, self.resident_check, self.remote)
+    }
+
+    /// What tells this file's names apart from other files, if anything does.
+    fn hardlink(&self, item: &Listed) -> Option<u64> {
+        if item.is_dir {
+            return None;
         }
+        let id = hardlink_identity(self.fs, item.file_id)?;
+        Some(if self.remote {
+            remote_identity(id, item)
+        } else {
+            id
+        })
     }
 
     fn visit<'s>(&'s self, s: &rayon::Scope<'s>, dir: PathBuf, key: u64, bucket: Bucket) {
@@ -302,11 +323,7 @@ impl<'a> State<'a> {
                 logical: if item.is_dir { 0 } else { item.logical },
                 on_disk: self.on_disk(&item),
                 cloud_placeholder: cloud,
-                hardlink: if item.is_dir {
-                    None
-                } else {
-                    hardlink_identity(self.fs, item.file_id)
-                },
+                hardlink: self.hardlink(&item),
                 exact_name: exact_name(&item.name),
                 name: item.name.to_string_lossy().into_owned(),
                 modified: item.modified,
@@ -356,11 +373,13 @@ pub(crate) struct Drive {
     pub remote: bool,
 }
 
-/// Spinning disks get two threads (more just makes the head jump around); network
-/// shares are capped at eight so a NAS isn't flooded; everything else uses every core.
+/// Spinning disks get two threads (more just makes the head jump around); everything
+/// else uses every core. On a network share the threads mostly wait for answers, so
+/// their number has nothing to do with the cores: 16 took half as long as 8, and more
+/// could keep a small NAS from its other work.
 pub(crate) fn auto_threads(cores: usize, drive: Drive) -> usize {
     if drive.remote {
-        cores.min(8)
+        16
     } else if drive.seek_penalty == Some(true) {
         2
     } else {
@@ -441,6 +460,36 @@ pub(crate) fn hardlink_identity(fs: FileSystem, id: Option<(u64, u64)>) -> Optio
     }
 }
 
+/// Many a NAS says it is NTFS but joins several disks in one share, each counting its
+/// files from 1. So the same ID means the same file only if size and date agree too.
+fn remote_identity(id: u64, item: &Listed) -> u64 {
+    // Each step scatters all bits (as in SplitMix64) before the next number goes in, or
+    // neighbouring IDs and sizes would cancel out.
+    let scatter = |h: u64| {
+        let h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^ (h >> 31)
+    };
+    let h = scatter(id);
+    let h = scatter(h ^ item.logical);
+    scatter(h ^ u64::from(item.modified))
+}
+
+/// Larger than any file whose data can live inside its MFT record.
+const MAX_RESIDENT: u64 = 1024;
+
+/// `cluster`: see `State::resident_check`.
+fn size_on_disk(item: &Listed, cluster: Option<u64>, remote: bool) -> u64 {
+    let odd = cluster.is_some_and(|c| !item.on_disk.is_multiple_of(c));
+    match () {
+        _ if item.is_dir => 0,
+        _ if item.settled => item.on_disk,
+        // A NAS that says it is NTFS may use units of its own, for files of any size.
+        _ if odd && (!remote || item.logical <= MAX_RESIDENT) => 0,
+        _ => item.on_disk,
+    }
+}
+
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
@@ -517,7 +566,54 @@ fn list_portable(dir: &Path) -> std::io::Result<Vec<Listed>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drive, FileSystem, auto_threads, classify, hardlink_identity};
+    use super::{
+        Drive, FileSystem, Listed, auto_threads, classify, hardlink_identity, remote_identity,
+        size_on_disk,
+    };
+
+    fn file(logical: u64, on_disk: u64, modified: u32) -> Listed {
+        Listed {
+            name: "f".into(),
+            is_dir: false,
+            logical,
+            on_disk,
+            attributes: 0,
+            reparse_tag: 0,
+            file_id: None,
+            modified,
+            settled: false,
+        }
+    }
+
+    #[test]
+    fn odd_sizes_mean_inside_the_mft_only_where_that_can_be() {
+        let c = Some(4096);
+        assert_eq!(size_on_disk(&file(700, 704, 1), c, false), 0);
+        assert_eq!(size_on_disk(&file(700, 704, 1), c, true), 0);
+        assert_eq!(size_on_disk(&file(9000, 8192, 1), c, true), 8192);
+        // A NAS that compresses, or counts in 512-byte blocks.
+        assert_eq!(
+            size_on_disk(&file(9_000_000, 5_000_704, 1), c, true),
+            5_000_704
+        );
+        assert_eq!(size_on_disk(&file(700, 704, 1), None, false), 704);
+    }
+
+    #[test]
+    fn on_a_share_the_same_id_is_the_same_file_only_with_the_same_size_and_date() {
+        let id = |logical, modified| remote_identity(77, &file(logical, 0, modified));
+        assert_eq!(id(5000, 9), id(5000, 9));
+        assert_ne!(id(5000, 9), id(5001, 9));
+        assert_ne!(id(5000, 9), id(5000, 8));
+        assert_ne!(id(5000, 9), remote_identity(78, &file(5000, 0, 9)));
+        // Files made together have neighbouring IDs, like sizes and the same date.
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..200 {
+            for logical in 0..200 {
+                assert!(seen.insert(remote_identity(i, &file(logical, 0, 9))));
+            }
+        }
+    }
 
     #[test]
     #[ignore = "prints what this machine's drives report; run with --ignored --nocapture"]
@@ -569,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn network_shares_are_capped_to_stay_polite() {
+    fn network_shares_get_the_same_few_threads_on_any_computer() {
         assert_eq!(
             auto_threads(
                 32,
@@ -578,7 +674,7 @@ mod tests {
                     remote: true
                 }
             ),
-            8
+            16
         );
         assert_eq!(
             auto_threads(
@@ -588,7 +684,7 @@ mod tests {
                     remote: true
                 }
             ),
-            4
+            16
         );
     }
 
