@@ -102,11 +102,7 @@ pub fn layout(tree: &Tree, root: EntryId, opts: &Options) -> Layout {
     if opts.width <= 0.0 || opts.height <= 0.0 {
         return Layout::default();
     }
-    let marks = match (&opts.filter, &opts.only) {
-        (Some(f), _) => Some(matching(tree, root, f)),
-        (None, Some(only)) => Some(chosen(tree, root, only)),
-        (None, None) => None,
-    };
+    let marks = marks_for(tree, root, opts);
     let marks = marks.as_deref();
     let mut min_area = opts.min_area.max(0.0);
     for _ in 0..40 {
@@ -117,6 +113,15 @@ pub fn layout(tree: &Tree, root: EntryId, opts: &Options) -> Layout {
         min_area = (min_area * 2.0).max(1.0);
     }
     lay_out(tree, root, opts, f32::INFINITY, marks)
+}
+
+/// Per Entry: it is shown in colour; None when everything is.
+pub(crate) fn marks_for(tree: &Tree, root: EntryId, opts: &Options) -> Option<Vec<bool>> {
+    match (&opts.filter, &opts.only) {
+        (Some(f), _) => Some(matching(tree, root, f)),
+        (None, Some(only)) => Some(chosen(tree, root, only)),
+        (None, None) => None,
+    }
 }
 
 /// Per Entry: it is a matching file, or a folder holding one at any depth, under `root`.

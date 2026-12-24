@@ -4,6 +4,8 @@
   import { open, save } from "@tauri-apps/plugin-dialog";
   import TreeRows from "$lib/TreeRows.svelte";
   import Treemap from "$lib/Treemap.svelte";
+  import Sunburst from "$lib/Sunburst.svelte";
+  import { look, VIEWS } from "$lib/look.svelte";
   import TypesPanel from "$lib/TypesPanel.svelte";
   import FilteredRows from "$lib/FilteredRows.svelte";
   import CleanupPanel from "$lib/CleanupPanel.svelte";
@@ -479,11 +481,11 @@
         class="ghost maptoggle"
         class:on={showMap}
         aria-pressed={showMap}
-        title={showMap ? "Hide the treemap" : "Show the treemap"}
+        title={`${showMap ? "Hide" : "Show"} the ${VIEWS[look.view].toLowerCase()}`}
         onclick={() => (showMap = !showMap)}
       >
         <svg viewBox="0 0 16 16"><path d="M2 2.5h12v11H2zM8 2.5v11M8 8h6M2 9.5h6" /></svg>
-        Treemap
+        {VIEWS[look.view]}
       </button>
       <button
         class="ghost maptoggle"
@@ -668,21 +670,37 @@
         class="divider"
         role="separator"
         aria-orientation="horizontal"
-        aria-label="Resize the treemap"
+        aria-label={`Resize the ${VIEWS[look.view].toLowerCase()}`}
         onpointerdown={dragDivider}
       ></div>
       <div class="mappane" style:flex-basis={`${mapShare * 100}%`}>
-        <Treemap
-          rootId={current.folder.id}
-          rootSize={sizeOf(current.folder, mode)}
-          {mode}
-          version={summary}
-          {selected}
-          {filter}
-          rule={ruleFilter?.rule ?? null}
-          onselect={selectEntry}
-          onzoom={(id) => zoomTo(id)}
-        />
+        {#if look.view === "sunburst"}
+          <Sunburst
+            rootId={current.folder.id}
+            rootSize={sizeOf(current.folder, mode)}
+            rootName={current.folder.name}
+            parentId={current.crumbs.at(-2)?.id ?? null}
+            {mode}
+            version={summary}
+            {selected}
+            {filter}
+            rule={ruleFilter?.rule ?? null}
+            onselect={selectEntry}
+            onzoom={(id) => zoomTo(id)}
+          />
+        {:else}
+          <Treemap
+            rootId={current.folder.id}
+            rootSize={sizeOf(current.folder, mode)}
+            {mode}
+            version={summary}
+            {selected}
+            {filter}
+            rule={ruleFilter?.rule ?? null}
+            onselect={selectEntry}
+            onzoom={(id) => zoomTo(id)}
+          />
+        {/if}
       </div>
     {/if}
     </div>

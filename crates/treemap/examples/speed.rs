@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use shifttree_core::{EntryKind, RawEntry, SizeKind, TreeBuilder};
-use treemap::{Filter, Group, Options, breakdown, encode, largest, layout};
+use treemap::{Filter, Group, Options, breakdown, encode, encode_rings, largest, layout, rings};
 
 const EXTS: [&str; 10] = [
     "bin", "mp4", "jpg", "dll", "txt", "pak", "zip", "mp3", "rs", "pdf",
@@ -114,5 +114,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = encode(&tree, &l);
     });
     println!("drive filtered layout + encode: {ms:.1} ms (best of 5)");
+    for _ in 0..3 {
+        let started = Instant::now();
+        let r = rings(&tree, tree.root(), &opts);
+        let laid = started.elapsed();
+        let bytes = encode_rings(&tree, &r);
+        println!(
+            "sunburst: {} arcs in {laid:?}, {} bytes, total {:?}",
+            r.arcs.len(),
+            bytes.len(),
+            started.elapsed()
+        );
+    }
     Ok(())
 }

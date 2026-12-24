@@ -755,24 +755,57 @@ fn treemap(
 ) -> Result<tauri::ipc::Response, String> {
     let tree = current_tree(&state)?;
     let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    let opts = map_options(&state, &tree, &by, (width, height), filter, rule)?;
+    let layout = treemap::layout(&tree, folder, &opts);
+    Ok(tauri::ipc::Response::new(treemap::encode(&tree, &layout)))
+}
+
+/// The same as [`treemap`], as a sunburst: rings of arcs around the folder in view, in
+/// the binary layout of `treemap::encode_rings`.
+#[tauri::command]
+fn sunburst(
+    state: State<'_, AppState>,
+    id: u32,
+    by: String,
+    width: f32,
+    height: f32,
+    filter: Option<TypeFilter>,
+    rule: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let tree = current_tree(&state)?;
+    let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    let opts = map_options(&state, &tree, &by, (width, height), filter, rule)?;
+    let rings = treemap::rings(&tree, folder, &opts);
+    Ok(tauri::ipc::Response::new(treemap::encode_rings(
+        &tree, &rings,
+    )))
+}
+
+/// What the page asked a treemap or sunburst to show, and how big.
+fn map_options(
+    state: &AppState,
+    tree: &Arc<Tree>,
+    by: &str,
+    (width, height): (f32, f32),
+    filter: Option<TypeFilter>,
+    rule: Option<String>,
+) -> Result<treemap::Options, String> {
     let only = rule.map(|r| {
-        suggestions_for(&state, &tree)
+        suggestions_for(state, tree)
             .iter()
             .filter(|s| s.rule == r)
             .map(|s| s.entry)
             .collect()
     });
-    let opts = treemap::Options {
+    Ok(treemap::Options {
         only,
-        reclaim: Some(reclaim_for(&state, &tree)),
+        reclaim: Some(reclaim_for(state, tree)),
         width: width.clamp(0.0, 16_384.0),
         height: height.clamp(0.0, 16_384.0),
-        by: size_kind(&by),
+        by: size_kind(by),
         filter: filter.map(TypeFilter::into_filter).transpose()?,
         ..treemap::Options::default()
-    };
-    let layout = treemap::layout(&tree, folder, &opts);
-    Ok(tauri::ipc::Response::new(treemap::encode(&tree, &layout)))
+    })
 }
 
 /// A file-type filter from the page: a group (its number in `treemap::Group`), and
@@ -1673,6 +1706,7 @@ pub fn run() {
             cancel_scan,
             locate,
             treemap,
+            sunburst,
             describe,
             ancestors,
             types,

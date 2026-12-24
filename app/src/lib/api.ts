@@ -120,6 +120,9 @@ export const treemap = (
   filter: TypeFilter | null = null,
   rule: string | null = null,
 ) => invoke<ArrayBuffer>("treemap", { id, by, width, height, filter, rule });
+/** The same as a sunburst (binary, see rings.ts). */
+export const sunburst = (id: number, by: SizeMode, width: number, height: number, filter: TypeFilter | null, rule: string | null) =>
+  invoke<ArrayBuffer>("sunburst", { id, by, width, height, filter, rule });
 
 export type Risk = "safe" | "caution" | "dont-touch";
 export interface CleanupItem {

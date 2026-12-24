@@ -3,10 +3,13 @@
   // canvas above, hover tooltip, click to select, double-click to zoom in.
   import { onMount } from "svelte";
   import * as api from "./api";
-  import { formatBytes, formatCount, UNKNOWN_HINT, type Described, type SizeMode, type TypeFilter } from "./api";
-  import { decode, GROUPS, KIND_MORE, KIND_UNKNOWN, Renderer, tileAt, type MapData } from "./treemap";
+  import { formatBytes, type SizeMode, type TypeFilter } from "./api";
+  import LookMenu from "./LookMenu.svelte";
+  import MapTip from "./MapTip.svelte";
+  import { tipFor, type Tip } from "./tips";
+  import { decode, KIND_MORE, KIND_UNKNOWN, Renderer, tileAt, type MapData } from "./treemap";
   import { MIN_OUTLINE_SIDE, outlineFolder } from "./outline";
-  import { animating, COLOURS, look, palette, SHADINGS, type Colours, type Shading } from "./look.svelte";
+  import { animating, look, palette, SHADINGS } from "./look.svelte";
   import { DURATION_MS, ease, exitRects, startRects } from "./morph";
 
   interface Props {
@@ -37,7 +40,7 @@
   let drawn = $state(false);
   let loadingMap = $state(false);
   let hover = -1;
-  let tip = $state<{ x: number; y: number; title: string; lines: string[]; warn: string } | null>(null);
+  let tip = $state<({ x: number; y: number } & Tip) | null>(null);
   let request = 0;
 
   onMount(() => {
@@ -142,11 +145,6 @@
     }
   }
 
-  let menuOpen = $state(false);
-  function closeMenu(e: MouseEvent) {
-    if (!(e.target as HTMLElement).closest(".look")) menuOpen = false;
-  }
-
   const rect = (a: Float32Array, i: number): [number, number, number, number] => [a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3]];
 
   function paint() {
@@ -221,8 +219,6 @@
     }
   }
 
-  let described: { id: number; d: Described } | null = null;
-
   async function onmove(e: MouseEvent) {
     if (!data || progress < 1) return;
     const b = box.getBoundingClientRect();
@@ -240,41 +236,9 @@
       tip = null;
       return;
     }
-    const id = data.ids[i];
-    const kind = data.kinds[i];
-    const size = data.sizes[i];
-    const pct = rootSize > 0 ? ((size / rootSize) * 100).toFixed(size / rootSize < 0.01 ? 2 : 1) : "0";
-    if (!described || described.id !== id) {
-      try {
-        described = { id, d: await api.describe(id) };
-      } catch {
-        return;
-      }
-    }
-    if (hover !== i) return; // moved on while waiting
-    const d = described.d;
-    if (kind === KIND_MORE) {
-      tip = {
-        ...pos,
-        title: `${formatCount(data.counts[i])} smaller items`,
-        lines: [`in ${d.path}`, `${formatBytes(size)} · ${pct}% of view`],
-        warn: "",
-      };
-    } else {
-      const lines = [d.path, `${formatBytes(size)} · ${pct}% of view · ${GROUPS[data.groups[i]].name}`];
-      if (kind === KIND_UNKNOWN) lines.push(UNKNOWN_HINT);
-      tip = { ...pos, title: d.row.name, lines, warn: "" };
-    }
-    // Folders above it that were not fully read.
-    const f = data.parents[i];
-    if (f > 0) {
-      try {
-        const up = await api.describe(data.folderIds[f]);
-        if (hover === i && tip && up.row.incomplete) tip = { ...tip, warn: "⚠ Some folders here couldn't be read: sizes may be larger" };
-      } catch {
-        /* the tooltip is still useful without it */
-      }
-    }
+    const folder = data.parents[i] > 0 ? data.folderIds[data.parents[i]] : null;
+    const t = await tipFor({ id: data.ids[i], size: data.sizes[i], more: data.kinds[i] === KIND_MORE ? data.counts[i] : 0, unknown: data.kinds[i] === KIND_UNKNOWN, group: data.groups[i], folder }, rootSize);
+    if (hover === i && t) tip = { ...pos, ...t };
   }
 
   function onleave() {
@@ -310,8 +274,6 @@
   }
 </script>
 
-<svelte:window onclick={closeMenu} onkeydown={(e) => e.key === "Escape" && (menuOpen = false)} />
-
 <!-- An application region: it takes the mouse and Enter itself (the list is the keyboard path). -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <div
@@ -330,36 +292,8 @@
   <canvas class="overlay" bind:this={overlay} style:width={`${width}px`} style:height={`${height}px`}></canvas>
   {#if failed}<p class="failed">{failed}</p>{/if}
   {#if loadingMap && !drawn}<p class="failed">Drawing…</p>{/if}
-  <div class="look" role="presentation" onclick={(e) => e.stopPropagation()} ondblclick={(e) => e.stopPropagation()} onmousemove={(e) => e.stopPropagation()}>
-    <button class="lookbtn" aria-label="Treemap look" aria-expanded={menuOpen} title="Shading and colours" onclick={() => (menuOpen = !menuOpen)}>
-      <svg viewBox="0 0 16 16"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4" /></svg>
-    </button>
-    {#if menuOpen}
-      <div class="lookmenu" role="dialog" aria-label="Treemap look">
-        <fieldset>
-          <legend>Shading</legend>
-          {#each Object.entries(SHADINGS) as [key, s] (key)}
-            <label><input type="radio" name="shading" value={key} checked={look.shading === key} onchange={() => (look.shading = key as Shading)} />{s.label}</label>
-          {/each}
-        </fieldset>
-        <fieldset>
-          <legend>Colours</legend>
-          {#each Object.entries(COLOURS) as [key, c] (key)}
-            <label><input type="radio" name="colours" value={key} checked={look.colours === key} onchange={() => (look.colours = key as Colours)} />{c.label}</label>
-          {/each}
-        </fieldset>
-        <label class="toggle"><input type="checkbox" bind:checked={look.animate} />Animate zooming</label>
-        <label class="toggle" title="Stripes over what the Cleanup tab could free"><input type="checkbox" bind:checked={look.hatch} />Hatch reclaimable space</label>
-      </div>
-    {/if}
-  </div>
-  {#if tip}
-    <div class="tip" style:left={`${tip.x}px`} style:top={`${tip.y}px`}>
-      <strong>{tip.title}</strong>
-      {#each tip.lines as line (line)}<span>{line}</span>{/each}
-      {#if tip.warn}<span class="warn">{tip.warn}</span>{/if}
-    </div>
-  {/if}
+  <LookMenu />
+  {#if tip}<MapTip {...tip} />{/if}
 </div>
 
 <style>
@@ -391,104 +325,5 @@
     place-items: center;
     margin: 0;
     color: #c5c5c5;
-  }
-
-  .tip {
-    position: absolute;
-    z-index: 2;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    max-width: 300px;
-    padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius-md);
-    background: rgba(32, 32, 32, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: #fff;
-    font-size: var(--text-sm);
-    pointer-events: none;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
-  }
-
-  .tip strong {
-    font-weight: 600;
-    overflow-wrap: anywhere;
-  }
-
-  .tip span {
-    color: #c8c8c8;
-    overflow-wrap: anywhere;
-  }
-
-  .tip .warn {
-    color: #fce100;
-  }
-
-  .look {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    z-index: 3;
-  }
-
-  .lookbtn {
-    display: grid;
-    place-items: center;
-    width: 28px;
-    height: 24px;
-    padding: 0;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: var(--radius-sm);
-    background: rgba(32, 32, 32, 0.8);
-    color: #e6e6e6;
-  }
-
-  .lookbtn:hover,
-  .lookbtn[aria-expanded="true"] {
-    background: rgba(48, 48, 48, 0.95);
-  }
-
-  .lookmenu {
-    position: absolute;
-    top: 30px;
-    right: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    min-width: 180px;
-    padding: var(--space-2) var(--space-3);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: var(--radius-md);
-    background: rgba(32, 32, 32, 0.97);
-    color: #fff;
-    font-size: var(--text-sm);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
-  }
-
-  fieldset {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  legend {
-    margin-bottom: 2px;
-    color: #c8c8c8;
-    font-weight: 600;
-  }
-
-  .toggle {
-    padding-top: var(--space-1);
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
-  }
-
-  label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: 2px 0;
   }
 </style>

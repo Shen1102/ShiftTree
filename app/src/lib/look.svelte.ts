@@ -1,8 +1,11 @@
-// How the treemap looks (feature 2.5): shading style and colour palette, remembered.
+// Treemap or sunburst, and how it looks (feature 2.5): shading style and colour palette, remembered.
 import { BLIND, EVEN, type Swatch } from "./colours";
 
 export type Shading = "classic" | "flat" | "soft" | "contrast";
 export type Colours = "standard" | "blind";
+export type View = "treemap" | "sunburst";
+
+export const VIEWS: Record<View, string> = { treemap: "Treemap", sunburst: "Sunburst" };
 
 /** Light = ambient + diffuse × (cushion facing the light); edges darken by `edge`. */
 export interface ShadingParams {
@@ -33,6 +36,7 @@ const pick = <T extends string>(key: string, options: Record<T, unknown>, fallba
 };
 
 export const look = $state({
+  view: pick<View>("map.view", VIEWS, "treemap"),
   shading: pick<Shading>("treemap.shading", SHADINGS, "classic"),
   colours: pick<Colours>("treemap.colours", COLOURS, "standard"),
   /** Animate zooming and the size switch (off as well when Windows' animations are). */
@@ -42,6 +46,7 @@ export const look = $state({
 });
 
 $effect.root(() => {
+  $effect(() => localStorage.setItem("map.view", look.view));
   $effect(() => localStorage.setItem("treemap.shading", look.shading));
   $effect(() => localStorage.setItem("treemap.colours", look.colours));
   $effect(() => localStorage.setItem("treemap.animate", look.animate ? "1" : "0"));

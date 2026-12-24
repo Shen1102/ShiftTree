@@ -84,8 +84,12 @@ _Avoid_: Online-only file, stub
 A map of the current folder in which every file is a rectangle whose area is its size, nested inside its folders and coloured by file type.
 _Avoid_: Block view, heat map
 
+**Sunburst**:
+The other map of the current folder: the folder is the centre, each level below it a ring, and every item an arc whose length is its size; folders take the colour of the File Type that fills most of them.
+_Avoid_: Pie chart, ring chart, radial map
+
 **Smaller Items Tile**:
-One treemap rectangle standing for the children of a folder that are each too small to draw; it keeps the folder's proportions exact.
+One treemap rectangle (or Sunburst arc) standing for the children of a folder that are each too small to draw; it keeps the folder's proportions exact.
 _Avoid_: Other, misc tile
 
 **File Type**:
