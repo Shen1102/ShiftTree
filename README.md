@@ -37,10 +37,12 @@ The files are not code-signed, so Windows SmartScreen warns the first time one i
 
 ## Command line
 
-`shifttree-cli` lists what is biggest in a folder or drive and exports it, without admin rights:
+`shifttree-cli` lists what is biggest in a folder or drive, or what changed since a saved scan, and exports it, without admin rights:
 
 ```powershell
 cargo run --release -p shifttree-cli -- D:\Games --csv games.csv --min-size 10MB
+cargo run --release -p shifttree-cli -- D:\Games --save monday.snap
+cargo run --release -p shifttree-cli -- D:\Games --since monday.snap
 ```
 
 `--help` shows every option. It ends with 3 when some folders could not be read.

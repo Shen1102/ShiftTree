@@ -1,5 +1,6 @@
 //! `shifttree-cli`: scans a folder or drive without admin rights (a Walk Scan), lists
-//! what is biggest in it, and exports it as CSV or JSON. It only ever reads.
+//! what is biggest in it or what changed since a saved scan, and exports it as CSV or
+//! JSON. It only ever reads what it scans.
 
 use std::ffi::OsString;
 use std::io::{BufWriter, Write};
@@ -7,21 +8,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use export::{Format, Options, Written};
-use shifttree_core::{SizeKind, Tree};
+use shifttree_core::{ChangeStatus, SizeKind, Snapshot, Tree, compare};
 
 const HELP: &str = "\
 Shows what is using space in a folder or drive, and exports it.
 
-Usage: shifttree-cli <folder> [options]
+Usage: shifttree-cli <folder or saved scan> [options]
 
+  --save <file>       Keep this scan, to compare with later (e.g. monday.snap)
+  --since <file>      List what changed since that saved scan, instead of what is
+                      biggest; also takes the scans the app saves
   --csv <file>        Export every item as CSV, for a spreadsheet
   --json <file>       Export every item as JSON, for a program
                       (use - as the file to print the export instead)
   --min-size <size>   Leave smaller items out of exports, e.g. 500KB, 10MB
                       (1MB unless you say otherwise; 0 for everything)
   --folders-only      Export folders, not files
-  --force             Replace export files that already exist
-  --top <n>           List the n biggest items in the folder (15)
+  --force             Replace files that already exist
+  --top <n>           List the n biggest items or changes (15)
   --help, --version
 
 Ends with 0 when all went well, 1 when it failed, 2 when the options are wrong,
@@ -31,6 +35,8 @@ and 3 when it finished but some folders could not be read.
 #[derive(Debug, PartialEq)]
 struct Args {
     folder: PathBuf,
+    save: Option<PathBuf>,
+    since: Option<PathBuf>,
     exports: Vec<(Format, PathBuf)>,
     min_size: u64,
     folders_only: bool,
@@ -76,6 +82,8 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
     let mut folder = None;
     let mut out = Args {
         folder: PathBuf::new(),
+        save: None,
+        since: None,
         exports: Vec::new(),
         min_size: 1 << 20,
         folders_only: false,
@@ -87,6 +95,8 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         let name = arg.to_string_lossy().into_owned();
         let mut value = || args.next().ok_or(format!("{name} needs a value"));
         match name.as_str() {
+            "--save" => out.save = Some(value()?.into()),
+            "--since" => out.since = Some(value()?.into()),
             "--csv" => out.exports.push((Format::Csv, value()?.into())),
             "--json" => out.exports.push((Format::Json, value()?.into())),
             "--min-size" => {
@@ -110,6 +120,9 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
     let to_screen = out.exports.iter().filter(|(_, f)| is_screen(f)).count();
     if to_screen > 1 {
         return Err("Only one export can be printed".into());
+    }
+    if to_screen > 0 && out.since.is_some() {
+        return Err("--since prints its list, so the export must go to a file".into());
     }
     Ok(out)
 }
@@ -161,16 +174,46 @@ fn full_path(folder: &Path) -> std::io::Result<PathBuf> {
     std::path::absolute(folder)
 }
 
-/// Whether every folder could be read.
-fn run(args: &Args) -> Result<bool, String> {
-    // Before a long scan, not after it.
-    for (_, file) in &args.exports {
-        if !is_screen(file) && !args.force && file.exists() {
-            let file = file.display();
-            return Err(format!("{file} already exists; use --force to replace it"));
-        }
+/// A Scan, made now or saved earlier.
+struct Scanned {
+    snap: Snapshot,
+    skipped: Vec<scan_walk::Skipped>,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn open(file: &Path) -> Result<Snapshot, String> {
+    let wrong = |e: &dyn std::fmt::Display| format!("Could not open {}: {e}", file.display());
+    let f = std::fs::File::open(file).map_err(|e| wrong(&e))?;
+    Snapshot::read_from(std::io::BufReader::new(f)).map_err(|e| wrong(&e))
+}
+
+/// The file appears (or replaces the one there) only once complete.
+fn save(snap: &Snapshot, file: &Path) -> Result<(), String> {
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let written = std::fs::File::create(&tmp)
+        .map_err(Into::into)
+        .and_then(|f| snap.write_to(BufWriter::new(f)))
+        .and_then(|()| Ok(std::fs::rename(&tmp, file)?));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Could not write {}: {e}", file.display())
+    })
+}
+
+fn scan(folder: &Path) -> Result<Scanned, String> {
+    let folder = full_path(folder).map_err(|e| e.to_string())?;
+    if folder.is_file() {
+        return Ok(Scanned {
+            snap: open(&folder)?,
+            skipped: Vec::new(),
+        });
     }
-    let folder = full_path(&args.folder).map_err(|e| e.to_string())?;
     let scan =
         scan_walk::walk(&folder, &scan_walk::WalkOptions::default()).map_err(|e| e.to_string())?;
     let mut tree = scan.tree;
@@ -179,35 +222,59 @@ fn run(args: &Args) -> Result<bool, String> {
     {
         tree.add_unknown(used);
     }
-    let scanned_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs());
+    Ok(Scanned {
+        snap: Snapshot {
+            taken_at: now(),
+            tree,
+        },
+        skipped: scan.skipped,
+    })
+}
+
+/// Whether every folder could be read.
+fn run(args: &Args) -> Result<bool, String> {
+    // Before a long scan, not after it.
+    let since = args.since.as_deref().map(open).transpose()?;
+    for file in args.exports.iter().map(|(_, f)| f).chain(&args.save) {
+        if !is_screen(file) && !args.force && file.exists() {
+            let file = file.display();
+            return Err(format!("{file} already exists; use --force to replace it"));
+        }
+    }
+    let scan = scan(&args.folder)?;
+    let tree = &scan.snap.tree;
 
     // An export on the screen must be the only thing there.
-    if !args.exports.iter().any(|(_, f)| is_screen(f)) {
-        list(&tree, args.top).map_err(|e| e.to_string())?;
+    if let Some(old) = &since {
+        list_changes(old, &scan.snap, args.top).map_err(|e| e.to_string())?;
+    } else if !args.exports.iter().any(|(_, f)| is_screen(f)) {
+        list(tree, args.top).map_err(|e| e.to_string())?;
     }
     for (format, file) in &args.exports {
         let opts = Options {
             format: *format,
             min_size: args.min_size,
             folders_only: args.folders_only,
-            scanned_at,
+            scanned_at: Some(scan.snap.taken_at),
         };
         if is_screen(file) {
             let mut out = BufWriter::new(std::io::stdout().lock());
-            export::write(&tree, tree.root(), &opts, &mut out)
+            export::write(tree, tree.root(), &opts, &mut out)
                 .and_then(|w| out.flush().map(|()| w))
                 .map_err(|e| format!("Could not print the export: {e}"))?;
             continue;
         }
-        let Written { items, left_out } = export::write_file(&tree, tree.root(), &opts, file)
+        let Written { items, left_out } = export::write_file(tree, tree.root(), &opts, file)
             .map_err(|e| format!("Could not write {}: {e}", file.display()))?;
         eprintln!(
             "Wrote {items} items to {} ({left_out} left out)",
             file.display()
         );
+    }
+
+    if let Some(file) = &args.save {
+        save(&scan.snap, file)?;
+        eprintln!("Saved the scan to {}", file.display());
     }
 
     for s in scan.skipped.iter().take(10) {
@@ -216,7 +283,66 @@ fn run(args: &Args) -> Result<bool, String> {
     if scan.skipped.len() > 10 {
         eprintln!("…and {} more folders", scan.skipped.len() - 10);
     }
-    Ok(scan.skipped.is_empty())
+    // A saved scan knows that something was left out, but not why.
+    let complete = scan.skipped.is_empty() && !tree.is_incomplete(tree.root());
+    if !complete && scan.skipped.is_empty() {
+        eprintln!("Some folders could not be read when this scan was made");
+    }
+    Ok(complete)
+}
+
+fn signed(old: u64, new: u64) -> String {
+    let sign = if new < old { '-' } else { '+' };
+    format!("{sign}{}", human(new.abs_diff(old)))
+}
+
+/// `3 days`, `5 hours`: how much later one scan was made than the other.
+fn time_between(old: u64, new: u64) -> String {
+    let s = new.abs_diff(old);
+    let (n, unit) = match s {
+        0..60 => (s, "second"),
+        60..3600 => (s / 60, "minute"),
+        3600..172_800 => (s / 3600, "hour"),
+        _ => (s / 86_400, "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+fn list_changes(old: &Snapshot, new: &Snapshot, top: usize) -> std::io::Result<()> {
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let total = |s: &Snapshot| s.tree.size(s.tree.root(), SizeKind::OnDisk);
+    let (was, is) = (total(old), total(new));
+    let order = if new.taken_at < old.taken_at {
+        "earlier"
+    } else {
+        "later"
+    };
+    writeln!(
+        out,
+        "{} in {} ({} -> {}, {} {order})",
+        signed(was, is),
+        new.tree.path(new.tree.root()),
+        human(was),
+        human(is),
+        time_between(old.taken_at, new.taken_at),
+    )?;
+    let all = compare(&old.tree, &new.tree);
+    let count = all.notable().count();
+    for c in all.notable().take(top) {
+        let what = match c.status {
+            ChangeStatus::Grew => "grew",
+            ChangeStatus::Shrank => "shrank",
+            ChangeStatus::Added => "new",
+            ChangeStatus::Removed => "gone",
+        };
+        writeln!(out, "{:>11}  {what:<6}  {}", signed(c.old, c.new), c.path)?;
+    }
+    if count == 0 {
+        writeln!(out, "Nothing changed in size")?;
+    } else if count > top {
+        writeln!(out, "...and {} smaller changes", count - top)?;
+    }
+    out.flush()
 }
 
 fn list(tree: &Tree, top: usize) -> std::io::Result<()> {
