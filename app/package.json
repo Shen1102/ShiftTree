@@ -11,7 +11,7 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri",
-    "test": "tsc --ignoreConfig --outDir .test-out --target es2022 --module es2022 --moduleResolution bundler --strict --skipLibCheck src/lib/outline.test.ts src/lib/colours.test.ts src/lib/morph.test.ts src/lib/picks.test.ts && node .test-out/outline.test.js && node .test-out/colours.test.js && node .test-out/morph.test.js && node .test-out/picks.test.js"
+    "test": "tsc --ignoreConfig --outDir .test-out --target es2022 --module es2022 --moduleResolution bundler --strict --skipLibCheck src/lib/outline.test.ts src/lib/colours.test.ts src/lib/morph.test.ts src/lib/picks.test.ts && node --test --test-concurrency=1 .test-out/outline.test.js .test-out/colours.test.js .test-out/morph.test.js .test-out/picks.test.js"
   },
   "license": "MIT OR Apache-2.0",
   "dependencies": {

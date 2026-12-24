@@ -125,9 +125,13 @@ const big: Tile[] = [];
 for (let i = 0; i < N; i++) big.push({ rect: [(i % 500) * 2, Math.floor(i / 500) * 2, 2, 2], id: 1000 + i, kind: KIND_FILE, parent: 0 });
 const bigBefore = layout(big.filter((_, i) => i % 2 === 0), [{ rect: [0, 0, 1000, 1000], id: 1, parent: NO }]);
 const bigAfter = layout(big, [{ rect: [0, 0, 1000, 1000], id: 1, parent: NO }]);
-const t0 = performance.now();
-startRects(bigBefore, bigAfter);
-const ms = performance.now() - t0;
+// The middle of five runs, so one slow moment on a busy PC doesn't fail it.
+const times = Array.from({ length: 5 }, () => {
+  const t0 = performance.now();
+  startRects(bigBefore, bigAfter);
+  return performance.now() - t0;
+}).sort((a, b) => a - b);
+const ms = times[2];
 check("start positions for 250,000 tiles take under 30 ms", ms < 30, `${ms.toFixed(1)} ms`);
 
 if (failed) {
