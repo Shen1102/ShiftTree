@@ -40,21 +40,15 @@ fn a_scan_through_a_network_share_finds_the_same() -> Res {
     Ok(())
 }
 
-fn output(program: &str, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
-    let out = std::process::Command::new(program).args(args).output()?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
-/// e.g. `ReFS`, for `T:\`.
-fn file_system(drive: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let ask = format!("(Get-Volume -DriveLetter {}).FileSystem", &drive[..1]);
-    output("powershell", &["-NoProfile", "-Command", &ask])
-}
-
-/// Which clusters a file is in, as Windows tells it.
-fn extents(file: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
-    let file = file.display().to_string();
-    output("fsutil", &["file", "queryextents", &file])
+/// Whether Windows says that a file's data is in no cluster.
+fn in_no_cluster(file: &std::path::Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let out = std::process::Command::new("fsutil")
+        .args(["file", "queryextents"])
+        .arg(file)
+        .output()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    eprintln!("  {}", said.trim());
+    Ok(said.contains("No extents"))
 }
 
 /// exFAT, FAT32 and ReFS drives to test on, e.g. `SHIFTTREE_TEST_DRIVES=X:\;Y:\`. GitHub's
@@ -87,19 +81,14 @@ fn sizes_are_right_on_other_file_systems() -> Res {
             assert_eq!(t.size(sub, SizeKind::Logical), size, "{drive}");
             let on_disk = t.size(sub, SizeKind::OnDisk);
             let file = root.join(format!(r"sub{i}\deep\{size}.bin"));
-            // ReFS keeps small files outside of clusters, and Windows then says how many
-            // bytes that takes. There, what it says of the single file is right.
-            let small = on_disk < cluster && size < cluster && file_system(drive)? == "ReFS";
-            let right = if small {
-                sys::compressed_size(&file).ok_or("no size")?
+            // NTFS and ReFS keep tiny files inside their file table, in no cluster at all.
+            let right = if on_disk < cluster && in_no_cluster(&file)? {
+                0
             } else {
                 round_up(size, cluster)
             };
             let line = format!("{drive} {size} bytes: {on_disk} on disk, {right} expected");
             eprintln!("{line}");
-            if small {
-                eprintln!("  {}", extents(&file)?);
-            }
             if on_disk != right {
                 wrong.push(line);
             }

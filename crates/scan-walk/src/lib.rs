@@ -178,8 +178,8 @@ fn pool(root: &Path, opts: &WalkOptions) -> Result<rayon::ThreadPool, WalkError>
 
 struct State<'a> {
     fs: FileSystem,
-    /// NTFS cluster size: an allocation that is not a whole number of clusters is
-    /// data stored inside the MFT record, which uses no space (ADR 0007).
+    /// Cluster size on NTFS and ReFS: an allocation that is not a whole number of clusters
+    /// is data stored inside the file table, which uses no space (ADR 0007).
     resident_check: Option<u64>,
     /// On a network share: what the server says about the disk behind it may not be so.
     remote: bool,
@@ -203,7 +203,7 @@ impl<'a> State<'a> {
         State {
             fs,
             remote: drive(root).remote,
-            resident_check: if fs == FileSystem::Ntfs {
+            resident_check: if matches!(fs, FileSystem::Ntfs | FileSystem::Refs) {
                 cluster_size(root)
             } else {
                 None
