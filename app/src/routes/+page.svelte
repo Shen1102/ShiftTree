@@ -73,6 +73,14 @@
 
   /** What changed since the last saved scan of the same place (after a rescan). */
   let changes = $state<Changes | null>(null);
+  /** The treemap is moving from how the last scan had it to now. */
+  let replay = $state<{ since: number; version: number } | null>(null);
+  let replayNote = $state("");
+  function playChanges() {
+    if (!changes || !summary) return;
+    replayNote = "";
+    replay = { since: changes.since, version: summary.version };
+  }
   /** Why the scan just made wasn't saved, if it wasn't. */
   let saveNote = $state("");
   /** What was last exported, until the next scan or a click. */
@@ -319,6 +327,7 @@
     filter = null;
     ruleFilter = null;
     changes = null;
+    replayNote = "";
     saveNote = "";
     exportNote = "";
     liveNote = "";
@@ -346,6 +355,7 @@
     filter = null;
     ruleFilter = null;
     changes = null;
+    replayNote = "";
     saveNote = "";
     exportNote = "";
     phase = "scanning";
@@ -627,7 +637,10 @@
       <div class="notice">This is the saved scan from {formatAgo(summary.savedAt ?? 0)}; files may have changed since. Rescan to see them as they are now and what changed.</div>
     {/if}
     {#if changes}
-      <ChangesNotice {changes} base={summary.path} />
+      <ChangesNotice {changes} base={summary.path} playing={replay != null} onplay={showMap && look.view === "treemap" ? playChanges : null} />
+      {#if replayNote}
+        <div class="notice">{replayNote}</div>
+      {/if}
     {/if}
     {#if saveNote}
       <div class="notice">{saveNote}</div>
@@ -814,6 +827,11 @@
             rule={ruleFilter?.rule ?? null}
             onselect={selectEntry}
             onzoom={(id) => zoomTo(id)}
+            {replay}
+            onreplayed={(problem) => {
+              replay = null;
+              replayNote = problem;
+            }}
           />
         {/if}
       </div>

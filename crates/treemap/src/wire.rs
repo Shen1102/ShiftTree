@@ -12,9 +12,9 @@
 //! ```
 //! app/src/lib/treemap.ts reads the same offsets; change both together.
 
-use shifttree_core::Tree;
+use shifttree_core::{EntryId, Follow, Tree};
 
-use crate::layout::{Layout, Tile, TileKind};
+use crate::layout::{Layout, Options, Tile, TileKind, layout};
 
 pub const HEADER_BYTES: usize = 16;
 pub const TILE_BYTES: usize = 52;
@@ -28,7 +28,26 @@ fn labelled(t: &Tile) -> bool {
     t.kind != TileKind::More && t.rect.w >= LABEL_MIN_W && t.rect.h >= LABEL_MIN_H
 }
 
+/// The map of `folder` (of `new`) as the earlier Tree `old` had it, with the ids that its
+/// items have in `new`, so that the page can move each tile to where it is now. What is
+/// gone gets an id past the end of `new`. None when the folder was not there.
+pub fn encode_past(old: &Tree, new: &Tree, folder: EntryId, opts: &Options) -> Option<Vec<u8>> {
+    let was = Follow::new(new, old).find(folder)?;
+    let mut now = Follow::new(old, new);
+    let past = layout(old, was, opts);
+    Some(encode_with(old, &past, |id| {
+        old.entry(id)
+            .and_then(|e| now.find(e))
+            .map_or((new.len() as u32).saturating_add(id), EntryId::index)
+    }))
+}
+
 pub fn encode(tree: &Tree, l: &Layout) -> Vec<u8> {
+    encode_with(tree, l, |id| id)
+}
+
+/// `id`: what to send in place of each id.
+fn encode_with(tree: &Tree, l: &Layout, mut id: impl FnMut(u32) -> u32) -> Vec<u8> {
     let labels: Vec<usize> = (0..l.tiles.len())
         .filter(|&i| labelled(&l.tiles[i]))
         .collect();
@@ -49,7 +68,7 @@ pub fn encode(tree: &Tree, l: &Layout) -> Vec<u8> {
         for v in t.cushion {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        for v in [t.id, t.parent, t.count] {
+        for v in [id(t.id), t.parent, t.count] {
             b.extend_from_slice(&v.to_le_bytes());
         }
         let kind = match t.kind {
@@ -69,7 +88,7 @@ pub fn encode(tree: &Tree, l: &Layout) -> Vec<u8> {
         for v in [f.rect.x, f.rect.y, f.rect.w, f.rect.h] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        b.extend_from_slice(&f.id.to_le_bytes());
+        b.extend_from_slice(&id(f.id).to_le_bytes());
         b.extend_from_slice(&f.parent.to_le_bytes());
     }
     for i in labels {

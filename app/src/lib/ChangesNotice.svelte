@@ -6,8 +6,11 @@
     changes: Changes;
     /** The scanned folder's path, left off the start of each change's path. */
     base: string;
+    /** Moves the map from how it was then to how it is now; null when no treemap is shown. */
+    onplay: (() => void) | null;
+    playing: boolean;
   }
-  let { changes, base }: Props = $props();
+  let { changes, base, onplay, playing }: Props = $props();
   let open = $state(false);
 
   const delta = $derived(changes.after - changes.before);
@@ -20,6 +23,7 @@
 </script>
 
 <div class="changes">
+  <div class="bar">
   <button class="head" aria-expanded={open} onclick={() => (open = !open)} disabled={changes.count === 0}>
     <span>
       Since the scan {formatAgo(changes.since)}: <strong class:up={delta > 0} class:down={delta < 0}>{signed(delta)}</strong>
@@ -29,6 +33,10 @@
       <span class="more">{open ? "Hide" : "What changed"} ({formatCount(changes.count)})</span>
     {/if}
   </button>
+  {#if onplay && changes.count > 0}
+    <button class="play" disabled={playing} title="Shows this folder in the treemap as it was then, and how it became what it is now" onclick={onplay}>Show on the map</button>
+  {/if}
+  </div>
   {#if open}
     <ul>
       {#each changes.top as c (c.path)}
@@ -53,9 +61,14 @@
     font-size: var(--text-sm);
   }
 
+  .bar {
+    display: flex;
+  }
+
   .head {
     display: flex;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
@@ -71,6 +84,18 @@
 
   .more {
     color: var(--accent);
+  }
+
+  .play {
+    padding: var(--space-1) var(--space-3);
+    border: 0;
+    background: none;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  .play:disabled {
+    color: var(--text-3);
   }
 
   .up {

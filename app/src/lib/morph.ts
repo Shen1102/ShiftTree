@@ -7,6 +7,9 @@ const NO_PARENT = 0xffffffff;
 
 /** How long a zoom or size switch takes. */
 export const DURATION_MS = 250;
+/** Showing what changed: how long the old map stands still, and then moves to the new one. */
+export const REPLAY_HOLD_MS = 900;
+export const REPLAY_MS = 1800;
 
 /** The parts of a decoded layout (treemap.ts MapData) the animation needs. */
 export interface LayoutLike {

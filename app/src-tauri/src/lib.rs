@@ -878,6 +878,42 @@ fn treemap(
     Ok(tauri::ipc::Response::new(treemap::encode(&tree, &layout)))
 }
 
+/// The treemap of folder `id` as the scan saved at `since` had it, with today's ids
+/// (`treemap::encode_past`). That scan is read again each time rather than kept in memory.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn treemap_before(
+    state: State<'_, AppState>,
+    version: u32,
+    since: u64,
+    id: u32,
+    by: String,
+    width: f32,
+    height: f32,
+    filter: Option<TypeFilter>,
+) -> Result<tauri::ipc::Response, String> {
+    let new = tree_at(&state, version)?;
+    let folder = new.entry(id).ok_or("That item is no longer in the scan")?;
+    let store = store_of(&state)?;
+    let opts = plain_options(&by, (width, height), filter)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = store
+            .list(new.volume())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|i| i.taken_at == since)
+            .ok_or("That saved scan is no longer there")?;
+        let old = store
+            .load(&info)
+            .map_err(|e| format!("That saved scan can't be opened: {e}"))?;
+        treemap::encode_past(&old.tree, &new, folder, &opts)
+            .map(tauri::ipc::Response::new)
+            .ok_or_else(|| "This folder was not there yet at the last scan".to_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// The same as [`treemap`], as a sunburst: rings of arcs around the folder in view, in
 /// the binary layout of `treemap::encode_rings`.
 #[tauri::command]
@@ -904,7 +940,7 @@ fn map_options(
     state: &AppState,
     tree: &Arc<Tree>,
     by: &str,
-    (width, height): (f32, f32),
+    size: (f32, f32),
     filter: Option<TypeFilter>,
     rule: Option<String>,
 ) -> Result<treemap::Options, String> {
@@ -918,6 +954,17 @@ fn map_options(
     Ok(treemap::Options {
         only,
         reclaim: Some(reclaim_for(state, tree)),
+        ..plain_options(by, size, filter)?
+    })
+}
+
+/// [`map_options`] without what is only known of the current Tree.
+fn plain_options(
+    by: &str,
+    (width, height): (f32, f32),
+    filter: Option<TypeFilter>,
+) -> Result<treemap::Options, String> {
+    Ok(treemap::Options {
         width: width.clamp(0.0, 16_384.0),
         height: height.clamp(0.0, 16_384.0),
         by: size_kind(by),
@@ -1878,6 +1925,7 @@ pub fn run() {
             forget_changes,
             locate,
             treemap,
+            treemap_before,
             sunburst,
             describe,
             ancestors,

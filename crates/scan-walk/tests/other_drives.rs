@@ -40,6 +40,23 @@ fn a_scan_through_a_network_share_finds_the_same() -> Res {
     Ok(())
 }
 
+fn output(program: &str, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    let out = std::process::Command::new(program).args(args).output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// e.g. `ReFS`, for `T:\`.
+fn file_system(drive: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let ask = format!("(Get-Volume -DriveLetter {}).FileSystem", &drive[..1]);
+    output("powershell", &["-NoProfile", "-Command", &ask])
+}
+
+/// Which clusters a file is in, as Windows tells it.
+fn extents(file: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {
+    let file = file.display().to_string();
+    output("fsutil", &["file", "queryextents", &file])
+}
+
 /// exFAT, FAT32 and ReFS drives to test on, e.g. `SHIFTTREE_TEST_DRIVES=X:\;Y:\`. GitHub's
 /// check makes some; elsewhere there are usually none, and the test is skipped.
 #[test]
@@ -48,6 +65,7 @@ fn sizes_are_right_on_other_file_systems() -> Res {
         eprintln!("skipped: SHIFTTREE_TEST_DRIVES is not set");
         return Ok(());
     };
+    let mut wrong = Vec::new();
     for drive in drives.split(';') {
         let dir = tempfile::tempdir_in(drive)?;
         let root = dir.path();
@@ -68,9 +86,25 @@ fn sizes_are_right_on_other_file_systems() -> Res {
             let size = size as u64;
             assert_eq!(t.size(sub, SizeKind::Logical), size, "{drive}");
             let on_disk = t.size(sub, SizeKind::OnDisk);
-            assert_eq!(on_disk, round_up(size, cluster), "{drive} {size} bytes");
+            let file = root.join(format!(r"sub{i}\deep\{size}.bin"));
+            // ReFS keeps small files outside of clusters, and Windows then says how many
+            // bytes that takes. There, what it says of the single file is right.
+            let small = on_disk < cluster && size < cluster && file_system(drive)? == "ReFS";
+            let right = if small {
+                sys::compressed_size(&file).ok_or("no size")?
+            } else {
+                round_up(size, cluster)
+            };
+            let line = format!("{drive} {size} bytes: {on_disk} on disk, {right} expected");
+            eprintln!("{line}");
+            if small {
+                eprintln!("  {}", extents(&file)?);
+            }
+            if on_disk != right {
+                wrong.push(line);
+            }
         }
-        eprintln!("{drive} with {cluster}-byte clusters: ok");
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     Ok(())
 }

@@ -16,4 +16,4 @@ pub use groups::{Group, ext_of, group_of};
 pub use layout::{FolderBox, Layout, NO_PARENT, Options, Tile, TileKind, layout, reclaimable};
 pub use rings::{ARC_BYTES, Arc, ArcKind, RINGS_HEADER_BYTES, Rings, encode_rings, rings};
 pub use squarify::{Rect, squarify};
-pub use wire::{FOLDER_BYTES, HEADER_BYTES, TILE_BYTES, encode};
+pub use wire::{FOLDER_BYTES, HEADER_BYTES, TILE_BYTES, encode, encode_past};

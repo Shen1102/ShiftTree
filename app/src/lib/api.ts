@@ -138,6 +138,9 @@ export const treemap = (
   filter: TypeFilter | null = null,
   rule: string | null = null,
 ) => invoke<ArrayBuffer>("treemap", { id, by, width, height, filter, rule });
+/** The treemap of folder `id` as the scan saved at `since` had it, with the ids of now. */
+export const treemapBefore = (version: number, since: number, id: number, by: SizeMode, width: number, height: number, filter: TypeFilter | null) =>
+  invoke<ArrayBuffer>("treemap_before", { version, since, id, by, width, height, filter });
 /** The same as a sunburst (binary, see rings.ts). */
 export const sunburst = (id: number, by: SizeMode, width: number, height: number, filter: TypeFilter | null, rule: string | null) =>
   invoke<ArrayBuffer>("sunburst", { id, by, width, height, filter, rule });

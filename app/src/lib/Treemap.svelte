@@ -1,16 +1,16 @@
 <script lang="ts">
   // The treemap of one folder: tiles drawn by WebGL2, labels and outlines on a 2D
   // canvas above, hover tooltip, click to select, double-click to zoom in.
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import * as api from "./api";
-  import { formatBytes, type SizeMode, type TypeFilter } from "./api";
+  import { formatAgo, formatBytes, type SizeMode, type TypeFilter } from "./api";
   import LookMenu from "./LookMenu.svelte";
   import MapTip from "./MapTip.svelte";
   import { tipFor, type Tip } from "./tips";
   import { decode, KIND_MORE, KIND_UNKNOWN, Renderer, tileAt, type MapData } from "./treemap";
   import { MIN_OUTLINE_SIDE, outlineFolder } from "./outline";
   import { animating, look, palette, SHADINGS } from "./look.svelte";
-  import { DURATION_MS, ease, exitRects, startRects } from "./morph";
+  import { DURATION_MS, ease, exitRects, REPLAY_HOLD_MS, REPLAY_MS, startRects } from "./morph";
 
   interface Props {
     rootId: number;
@@ -25,9 +25,13 @@
     rule?: string | null;
     onselect: (id: number) => void;
     onzoom: (folderId: number) => void;
+    /** Set to show the folder as the scan saved at `since` had it, then move to now. */
+    replay?: { since: number; version: number } | null;
+    /** The replay ended, or could not be shown (with why). */
+    onreplayed?: (problem: string) => void;
   }
 
-  let { rootId, rootSize, mode, version, selected, filter, rule = null, onselect, onzoom }: Props = $props();
+  let { rootId, rootSize, mode, version, selected, filter, rule = null, onselect, onzoom, replay = null, onreplayed }: Props = $props();
 
   let box: HTMLDivElement;
   let gl: HTMLCanvasElement;
@@ -67,6 +71,7 @@
       ro.disconnect();
       clearTimeout(timer);
       cancelAnimationFrame(frame);
+      if (replay) endReplay();
     };
   });
 
@@ -81,6 +86,7 @@
       .treemap(id, by, w, h, f ? { ...f } : null, r)
       .then((buf) => {
         if (mine !== request) return;
+        endReplay();
         const prev = data;
         const next = decode(buf, w, h);
         // Zooming and the size switch move the tiles; resizing, a new scan or a filter don't.
@@ -116,6 +122,64 @@
     paint();
   });
 
+  // Showing what changed since a saved scan: its layout stands still for a moment, then
+  // its tiles move to where they are now.
+  let then = $state("");
+  let hold: ReturnType<typeof setTimeout> | undefined;
+
+  $effect(() => {
+    if (replay) untrack(() => void play(replay));
+  });
+
+  async function play({ since, version }: { since: number; version: number }) {
+    const mine = request;
+    const [w, h] = [width, height];
+    const f = filter ? { ...filter } : null;
+    try {
+      const buf = await api.treemapBefore(version, since, rootId, mode, w, h, f);
+      if (!replay) return;
+      // Zoomed, resized or scanned again meanwhile.
+      if (mine !== request || !data || loadingMap) return endReplay();
+      stopAnimation();
+      const now = data;
+      const old = decode(buf, w, h);
+      then = formatAgo(since);
+      data = old;
+      hover = -1;
+      tip = null;
+      renderer?.setData(old);
+      paint();
+      hold = setTimeout(() => {
+        data = now;
+        if (!animating()) return endReplay();
+        const { from, fade } = startRects(old, now);
+        // What is gone fades where it was.
+        renderer?.setData(now, from, fade, old.rects);
+        animate(REPLAY_MS);
+      }, REPLAY_HOLD_MS);
+      current = now;
+    } catch (e) {
+      endReplay(String(e));
+    }
+  }
+
+  /** The layout of now, while an old one is on screen. */
+  let current: MapData | null = null;
+
+  /** Back to the map as it is now, at once. */
+  function endReplay(problem = "") {
+    clearTimeout(hold);
+    if (current) {
+      data = current;
+      current = null;
+      then = "";
+      renderer?.setData(data);
+      stopAnimation();
+      paint();
+    }
+    if (replay) onreplayed?.(problem);
+  }
+
   // What the layout on screen was made for, to tell a zoom from a resize.
   let shown: { id: number; by: SizeMode; w: number; h: number; f: unknown; version: unknown } | null = null;
   let frame = 0;
@@ -123,15 +187,16 @@
   /** Animation progress 0–1 while tiles move; 1 otherwise. */
   let progress = 1;
 
-  function animate() {
+  function animate(duration = DURATION_MS) {
     cancelAnimationFrame(frame);
     started = performance.now();
     progress = 0;
     const step = (now: number) => {
-      const raw = (now - started) / DURATION_MS;
+      const raw = (now - started) / duration;
       progress = raw >= 1 ? 1 : ease(raw);
       paint();
       if (progress < 1) frame = requestAnimationFrame(step);
+      else if (current) endReplay();
     };
     frame = requestAnimationFrame(step);
   }
@@ -220,7 +285,7 @@
   }
 
   async function onmove(e: MouseEvent) {
-    if (!data || progress < 1) return;
+    if (!data || progress < 1 || current) return;
     const b = box.getBoundingClientRect();
     const x = e.clientX - b.left;
     const y = e.clientY - b.top;
@@ -248,6 +313,7 @@
   }
 
   function onclick() {
+    if (current) return endReplay();
     if (progress < 1) return stopAnimation();
     if (!data || hover < 0) return;
     onselect(data.ids[hover]);
@@ -267,6 +333,7 @@
 
   // Keyboard: Enter zooms into the selected item's folder (select items in the list).
   function onkeydown(e: KeyboardEvent) {
+    if (current) return;
     if (e.key !== "Enter" || !data || selected == null) return;
     const i = data.ids.findIndex((id, t) => id === selected && data!.kinds[t] !== KIND_MORE);
     const f = i >= 0 ? zoomTarget(i) : data.folderIds.indexOf(selected) > 0 ? selected : null;
@@ -292,6 +359,7 @@
   <canvas class="overlay" bind:this={overlay} style:width={`${width}px`} style:height={`${height}px`}></canvas>
   {#if failed}<p class="failed">{failed}</p>{/if}
   {#if loadingMap && !drawn}<p class="failed">Drawing…</p>{/if}
+  {#if then}<p class="then">From the scan {then} to now</p>{/if}
   <LookMenu />
   {#if tip}<MapTip {...tip} />{/if}
 </div>
@@ -315,6 +383,19 @@
   }
 
   .overlay {
+    pointer-events: none;
+  }
+
+  .then {
+    position: absolute;
+    top: var(--space-2);
+    left: var(--space-2);
+    margin: 0;
+    padding: 2px var(--space-2);
+    border-radius: var(--radius-md);
+    background: rgba(0, 0, 0, 0.75);
+    color: #fff;
+    font-size: var(--text-sm);
     pointer-events: none;
   }
 
