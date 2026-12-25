@@ -11,3 +11,9 @@ A Snapshot that loads is always a well-formed Tree: every Entry reachable from t
 Every Scan is saved as a Snapshot in the background, in ShiftTree's data folder (`%LOCALAPPDATA%\ShiftTree` unless the user chooses another; a one-line `data-folder.txt` there names it). A Snapshot is **not** saved when that would leave less than 10 GB free on the data folder's drive: a tool for freeing space must never be what fills the system drive. The start screen then says so and offers to keep them elsewhere. The data folder is a Forbidden Protected Path, and the user's `rules.toml` lives there too, read again at each Scan.
 
 Opening a saved Scan is instant and makes no full rescan by itself (reading only what changed is another matter, see [ADR 0012](0012-saved-scans-catch-up.md)): a Fast Scan asks for admin rights and reads the whole drive, which should happen only when asked. After a rescan, the Comparison with the last saved Scan of the same place lists the files that changed and what was added or removed whole, biggest first.
+
+## Amendment (2026-12-25): smaller files (version 7)
+
+A scan of a 2.5-million-item system drive took 35.0 MB, a third of it for numbers that follow from others. Version 7 stores differences from what can be worked out: folder sizes and file counts from their contents, a file's size on disk from its size in whole 4 KB clusters, parents and display order from the Entry before. The same scan takes 22.3 MB (36% less) and saves and loads as fast as before. Display order is still stored (1.5 MB) rather than sorted again on loading, which would take 0.2 s more. Names are now half of the file; storing each different name once saved nothing beyond letting zstd look 32 MB back for repeats.
+
+Versions 1 to 6 still load; the tests keep a writer for version 6 to prove it. The checks on damaged files are the same for all versions.

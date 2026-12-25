@@ -135,8 +135,94 @@ pub fn file_of(body: &[u8], version: u16) -> Vec<u8> {
     z.finish().unwrap_or_else(|e| unreachable!("{e}"))
 }
 
-/// Seed Snapshot files: every seed tree in the current format, and older-format
-/// versions of them (version 3 as is, 2 without the child order, 1 also without
+/// A Tree as the body of a version 6 file, the last with plain columns.
+pub fn old_body(t: &Tree, taken_at: u64) -> Vec<u8> {
+    let entries: Vec<_> = (0..t.len() as u32).filter_map(|i| t.entry(i)).collect();
+    let mut b = taken_at.to_le_bytes().to_vec();
+    let u32_to = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+    let text = |b: &mut Vec<u8>, s: &str| {
+        u32_to(b, s.len() as u32);
+        b.extend_from_slice(s.as_bytes());
+    };
+    text(&mut b, t.volume());
+    u32_to(&mut b, t.len() as u32);
+    let names: String = entries.iter().map(|&e| t.name(e)).collect();
+    text(&mut b, &names);
+    for &e in &entries {
+        u32_to(&mut b, t.name(e).len() as u32);
+    }
+    for &e in &entries {
+        let folder = t.kind(e) == EntryKind::Folder;
+        b.push(
+            u8::from(folder) << 7
+                | u8::from(t.is_cloud_placeholder(e))
+                | u8::from(t.is_unreadable(e)) << 1
+                | u8::from(t.is_incomplete(e)) << 2,
+        );
+    }
+    for &e in &entries {
+        u32_to(&mut b, t.parent(e).map_or(u32::MAX, |p| p.index()));
+    }
+    for by in [SizeKind::Logical, SizeKind::OnDisk] {
+        for &e in &entries {
+            b.extend_from_slice(&t.size(e, by).to_le_bytes());
+        }
+    }
+    for &e in &entries {
+        b.extend_from_slice(&t.file_count(e).to_le_bytes());
+    }
+    let links: Vec<_> = entries
+        .iter()
+        .filter_map(|&e| Some((e.index(), t.hardlink_primary(e)?.index())))
+        .collect();
+    u32_to(&mut b, links.len() as u32);
+    for (other, primary) in links {
+        u32_to(&mut b, other);
+        u32_to(&mut b, primary);
+    }
+    let exact: Vec<(u32, Vec<u16>)> = entries
+        .iter()
+        .filter(|&&e| t.os_name(e) != t.name(e))
+        .map(|&e| (e.index(), units(&t.os_name(e))))
+        .collect();
+    u32_to(&mut b, exact.len() as u32);
+    for (id, units) in exact {
+        u32_to(&mut b, id);
+        u32_to(&mut b, units.len() as u32);
+        for u in units {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    for c in entries.iter().flat_map(|&e| t.children(e)) {
+        u32_to(&mut b, c.index());
+    }
+    for &e in &entries {
+        u32_to(&mut b, t.modified(e).unwrap_or(0));
+    }
+    let ids: Vec<_> = entries
+        .iter()
+        .filter(|&&e| t.hardlink_primary(e).is_none())
+        .filter_map(|&e| Some((e.index(), t.hardlink_identity(e)?)))
+        .collect();
+    u32_to(&mut b, ids.len() as u32);
+    for (primary, id) in ids {
+        u32_to(&mut b, primary);
+        b.extend_from_slice(&id.to_le_bytes());
+    }
+    b
+}
+
+#[cfg(windows)]
+fn units(name: &std::ffi::OsStr) -> Vec<u16> {
+    std::os::windows::ffi::OsStrExt::encode_wide(name).collect()
+}
+#[cfg(not(windows))]
+fn units(name: &std::ffi::OsStr) -> Vec<u16> {
+    name.to_string_lossy().encode_utf16().collect()
+}
+
+/// Seed Snapshot files: every seed tree in the current format, then in older ones
+/// (6 to 3 with fewer and fewer tables, 2 without the child order, 1 also without
 /// exact names) where the tree allows.
 pub fn seed_files() -> Vec<(Vec<u8>, Tree)> {
     let mut out = Vec::new();
@@ -148,9 +234,10 @@ pub fn seed_files() -> Vec<(Vec<u8>, Tree)> {
         }
         .write_to(&mut file)
         .unwrap_or_else(|e| unreachable!("{e}"));
-        let (body, _) = body_of(&file);
+        let body = old_body(&t, 1_700_000_000);
         let n = t.len();
         out.push((file, t.clone()));
+        out.push((file_of(&body, 6), t.clone()));
         // Version 5 has no hardlink identities.
         let links = t.hardlink_identities().count();
         let v5 = &body[..body.len() - 4 - 12 * links];

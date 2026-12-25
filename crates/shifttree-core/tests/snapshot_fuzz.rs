@@ -61,10 +61,12 @@ fn put_u32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// The first seed (nested folders, Hardlinks, exact name) as a body, version 4.
+/// The first seed (nested folders, Hardlinks, exact name) as a body, version 6: its
+/// plain columns are easy to damage by hand, and all versions share the checks.
 fn first() -> (Vec<u8>, Offsets) {
-    let (file, _) = &seed_files()[0];
+    let (file, _) = &seed_files()[1];
     let (body, version) = body_of(file);
+    assert_eq!(version, 6);
     let o = offsets(&body, version);
     (body, o)
 }
@@ -139,14 +141,14 @@ fn a_repeated_or_missing_entry_in_the_child_order_is_refused() {
     let (body, o) = first();
     let order = o
         .order
-        .unwrap_or_else(|| unreachable!("version 4 has an order"));
+        .unwrap_or_else(|| unreachable!("version 6 has an order"));
     let mut repeated = body.clone();
     let first_child = u32_at(&body, order) as u32;
     put_u32(&mut repeated, order + 4, first_child);
-    assert!(refused(&repeated, 4));
+    assert!(refused(&repeated, 6));
     let mut missing = body.clone();
     put_u32(&mut missing, order + 4, 0);
-    assert!(refused(&missing, 4));
+    assert!(refused(&missing, 6));
 }
 
 #[test]
@@ -154,7 +156,7 @@ fn a_hardlink_pointing_outside_the_tree_is_refused() {
     let (mut body, o) = first();
     assert!(u32_at(&body, o.hardlinks) > 0, "the seed has a hardlink");
     put_u32(&mut body, o.hardlinks + 8, (o.n + 5) as u32);
-    assert!(refused(&body, 4));
+    assert!(refused(&body, 6));
 }
 
 #[test]
@@ -162,7 +164,7 @@ fn a_huge_entry_count_in_a_tiny_file_is_refused_quickly() {
     let (mut body, o) = first();
     put_u32(&mut body, o.n_at, 0x7FFF_FFFE);
     let started = std::time::Instant::now();
-    assert!(refused(&body, 4));
+    assert!(refused(&body, 6));
     assert!(started.elapsed() < std::time::Duration::from_millis(500));
 }
 
@@ -171,7 +173,7 @@ fn a_file_with_children_is_refused() {
     let (mut body, o) = first();
     // Entry 1 is the folder "games", which holds files.
     body[o.kinds + 1] &= !0x80;
-    assert!(refused(&body, 4));
+    assert!(refused(&body, 6));
 }
 
 #[test]
@@ -179,7 +181,7 @@ fn children_bigger_than_their_folder_are_refused() {
     let (mut body, o) = first();
     // Entry 2 is a file inside "games": make it far bigger than "games".
     body[o.on_disk + 8 * 2..o.on_disk + 8 * 3].copy_from_slice(&(u64::MAX / 2).to_le_bytes());
-    assert!(refused(&body, 4));
+    assert!(refused(&body, 6));
 }
 
 #[test]
@@ -187,7 +189,7 @@ fn a_body_far_bigger_than_its_compressed_size_is_refused_early() {
     // 512 MiB of zeros after a valid body compresses to a few KiB: a "zip bomb".
     let (mut body, _) = first();
     body.resize(body.len() + (512 << 20), 0);
-    let file = file_of(&body, 4);
+    let file = file_of(&body, 6);
     assert!(file.len() < 1 << 20, "{} bytes", file.len());
     let started = std::time::Instant::now();
     let r = Snapshot::read_from(file.as_slice());
@@ -208,7 +210,7 @@ fn run(cases: u64, seed: u64) -> Result<(), String> {
         let mut body = body.clone();
         mutate(&mut body, &mut rng);
         let version = if rng.below(8) == 0 {
-            1 + rng.below(4) as u16
+            1 + rng.below(7) as u16
         } else {
             *version
         };

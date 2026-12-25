@@ -7,15 +7,29 @@
 //! reserved    u16 (zero)
 //! body        one zstd frame (with checksum) holding the columns below, little-endian
 //! ```
-//! Body: taken_at u64 · volume (u32 len + utf8) · n u32 · names (u32 len + utf8)
+//! Body, version 7. `var` is a LEB128 varint, `zig` one of a signed difference
+//! (zigzag, wrapping). What can be worked out from other columns is stored as the
+//! difference from that, which is nearly always 0:
+//! taken_at u64 · volume (u32 len + utf8) · n u32 · kind/flags u8×n
+//! · name_len var×n · names (u32 len + utf8)
+//! · parent zig×n, from the Entry before (the root's is -1)
+//! · child order zig×(n-1), from the one before: every non-root Entry, grouped by
+//!   parent (ascending), each group in display order
+//! · logical var×n and files var×n, less what the children add up to
+//! · on_disk zig×n: a folder's from what its children add up to, a file's from its
+//!   logical size in whole [`CLUSTER`]s
+//! · modified u32×n (Unix seconds, 0 unknown; a folder's is the newest inside it)
+//! · hardlink pairs (u32 m + (entry var from the one before, primary zig from entry)×m)
+//! · exact names (u32 k + (u32 entry, u32 units, u16×units)×k)
+//! · hardlink identities (u32 m + primary var×m, from the one before + identity u64×m)
+//!
+//! Body, versions 1 to 6: taken_at u64 · volume · n u32 · names (u32 len + utf8)
 //! · name_len u32×n · kind/flags u8×n · parent u32×n · logical u64×n · on_disk u64×n
 //! · files u64×n · hardlink pairs (u32 m + (u32, u32)×m)
-//! · exact names (u32 k + (u32 entry, u32 units, u16×units)×k), version 2 and later
-//! · child order u32×(n-1): every non-root Entry, grouped by parent (ascending),
-//!   each group in display order, version 3 and later; older versions re-sort on load
-//! · modified u32×n (Unix seconds, 0 unknown; a folder's is the newest inside it),
-//!   version 5 and later; older versions load as unknown
-//! · hardlink identities (u32 m + (u32 primary, u64 identity)×m), version 6 and later
+//! · exact names, version 2 and later
+//! · child order u32×(n-1), version 3 and later; older versions re-sort on load
+//! · modified u32×n, version 5 and later; older versions load as unknown
+//! · hardlink identities (u32 m + (u32 primary, u64 identity)×m), version 6
 //!
 //! kind/flags: 0x80 folder · 0x01 Cloud Placeholder · 0x02 Unreadable and 0x04
 //! Incomplete (version 4 and later; earlier versions never set them)
@@ -25,8 +39,12 @@ use std::io::{Read, Write};
 use crate::tree::{CLOUD, EntryKind, INCOMPLETE, NONE, Tree, UNREADABLE};
 
 const MAGIC: &[u8; 8] = b"SHFTSNAP";
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
+/// The usual cluster of NTFS: what a file's size on disk is guessed from.
+const CLUSTER: u64 = 4096;
 const FOLDER_BIT: u8 = 0x80;
+/// How far back repeats are looked for: 32 MB, which reading also needs in memory.
+const WINDOW_LOG: u32 = 25;
 /// Refuse to decompress more than this, so a damaged file cannot exhaust memory.
 const MAX_BODY: u64 = 16 << 30;
 /// Nor more than this many times the compressed bytes read so far (plus
@@ -68,11 +86,12 @@ impl Snapshot {
 
         let mut z = zstd::Encoder::new(w, 3)?;
         z.include_checksum(true)?;
+        // The same names come again megabytes apart.
+        z.long_distance_matching(true)?;
+        z.window_log(WINDOW_LOG)?;
         z.write_all(&taken_at.to_le_bytes())?;
         write_str(&mut z, &t.volume)?;
         z.write_all(&(t.len() as u32).to_le_bytes())?;
-        write_str(&mut z, &t.names)?;
-        write_u32s(&mut z, &t.name_len)?;
         let kinds: Vec<u8> = t
             .kind
             .iter()
@@ -86,24 +105,52 @@ impl Snapshot {
             })
             .collect();
         z.write_all(&kinds)?;
-        write_u32s(&mut z, &t.parent)?;
-        write_u64s(&mut z, &t.logical)?;
-        write_u64s(&mut z, &t.on_disk)?;
-        write_u64s(&mut z, &t.files)?;
-        z.write_all(&(t.hardlink_primary.len() as u32).to_le_bytes())?;
-        for &(other, primary) in &t.hardlink_primary {
-            z.write_all(&other.to_le_bytes())?;
-            z.write_all(&primary.to_le_bytes())?;
-        }
-        z.write_all(&(t.exact_names.len() as u32).to_le_bytes())?;
-        let mut order = Vec::with_capacity(t.len().saturating_sub(1));
-        for p in 0..t.len() {
-            let mut c = t.first_child[p];
-            while c != NONE {
-                order.push(c);
-                c = t.next_sibling[c as usize];
+        write_vars(&mut z, t.name_len.iter().map(|&l| l.into()))?;
+        write_str(&mut z, &t.names)?;
+        // The root's is NONE, which reads as -1.
+        write_steps(&mut z, t.parent.iter().map(|&p| i64::from(p as i32)))?;
+        let order = (0..t.len()).flat_map(|p| {
+            let next = |&c: &u32| Some(t.next_sibling[c as usize]).filter(|&c| c != NONE);
+            std::iter::successors(Some(t.first_child[p]).filter(|&c| c != NONE), next)
+        });
+        write_steps(&mut z, order.map(i64::from))?;
+
+        let children = |column: &[u64]| {
+            let mut sums = vec![0u64; t.len()];
+            for (&p, &v) in t.parent.iter().zip(column).skip(1) {
+                let sum = &mut sums[p as usize];
+                *sum = sum.wrapping_add(v);
             }
+            sums
+        };
+        for column in [&t.logical, &t.files] {
+            let sums = children(column);
+            write_vars(
+                &mut z,
+                column.iter().zip(sums).map(|(v, s)| v.wrapping_sub(s)),
+            )?;
         }
+        let sums = children(&t.on_disk);
+        let off = (0..t.len()).map(|i| {
+            let guess = match t.kind[i] {
+                EntryKind::Folder => sums[i],
+                EntryKind::File => whole_clusters(t.logical[i]),
+            };
+            zigzag(t.on_disk[i].wrapping_sub(guess) as i64)
+        });
+        write_vars(&mut z, off)?;
+        drop(sums);
+        write_u32s(&mut z, &t.modified)?;
+
+        z.write_all(&(t.hardlink_primary.len() as u32).to_le_bytes())?;
+        let mut last = 0;
+        let pairs = t.hardlink_primary.iter().flat_map(|&(other, primary)| {
+            let step = u64::from(other - last);
+            last = other;
+            [step, zigzag(i64::from(primary) - i64::from(other))]
+        });
+        write_vars(&mut z, pairs)?;
+        z.write_all(&(t.exact_names.len() as u32).to_le_bytes())?;
         for (id, units) in &t.exact_names {
             z.write_all(&id.to_le_bytes())?;
             z.write_all(&(units.len() as u32).to_le_bytes())?;
@@ -111,11 +158,15 @@ impl Snapshot {
                 z.write_all(&u.to_le_bytes())?;
             }
         }
-        write_u32s(&mut z, &order)?;
-        write_u32s(&mut z, &t.modified)?;
         z.write_all(&(t.link_ids.len() as u32).to_le_bytes())?;
-        for &(primary, identity) in &t.link_ids {
-            z.write_all(&primary.to_le_bytes())?;
+        let mut last = 0;
+        let steps = t.link_ids.iter().map(|&(primary, _)| {
+            let step = u64::from(primary - last);
+            last = primary;
+            step
+        });
+        write_vars(&mut z, steps)?;
+        for &(_, identity) in &t.link_ids {
             z.write_all(&identity.to_le_bytes())?;
         }
         z.finish()?.flush()?;
@@ -165,60 +216,156 @@ impl Snapshot {
     }
 }
 
-fn decode_body(body: &[u8], version: u16) -> Result<Snapshot, SnapshotError> {
-    let mut c = Cursor(body);
-    let taken_at = c.u64()?;
-    let volume = c.string()?;
-    let n = c.u32()? as usize;
-    if n == 0 || n >= NONE as usize {
-        return Err(SnapshotError::Corrupt("entry count"));
-    }
-    let names = c.string()?;
-    let name_len = c.u32s(n)?;
-    let kinds = c.take(n)?;
-    let parent = c.u32s(n)?;
-    let logical = c.u64s(n)?;
-    let on_disk = c.u64s(n)?;
-    let files = c.u64s(n)?;
-    let m = c.u32()? as usize;
-    let mut hardlink_primary = Vec::with_capacity(m.min(n));
-    for _ in 0..m {
-        hardlink_primary.push((c.u32()?, c.u32()?));
-    }
-    let mut exact_names = Vec::new();
-    if version >= 2 {
-        let k = c.u32()? as usize;
-        for _ in 0..k {
-            let id = c.u32()?;
-            let len = c.u32()? as usize;
-            let bytes = c.take(
-                len.checked_mul(2)
-                    .ok_or(SnapshotError::Corrupt("exact name length"))?,
-            )?;
-            let units = bytes
-                .as_chunks()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes(*b))
-                .collect();
-            exact_names.push((id, units));
+/// A body's columns as read, not yet checked against each other.
+#[derive(Default)]
+struct Columns {
+    taken_at: u64,
+    volume: String,
+    names: String,
+    name_len: Vec<u32>,
+    kinds: Vec<u8>,
+    parent: Vec<u32>,
+    logical: Vec<u64>,
+    on_disk: Vec<u64>,
+    files: Vec<u64>,
+    hardlink_primary: Vec<(u32, u32)>,
+    exact_names: Vec<(u32, Vec<u16>)>,
+    /// None: children are to be sorted.
+    order: Option<Vec<u32>>,
+    modified: Vec<u32>,
+    link_ids: Vec<(u32, u64)>,
+}
+
+impl Columns {
+    fn read(body: &[u8], version: u16) -> Result<Self, SnapshotError> {
+        let mut c = Cursor(body);
+        let mut out = Columns {
+            taken_at: c.u64()?,
+            volume: c.string()?,
+            ..Self::default()
+        };
+        let n = c.u32()? as usize;
+        if n == 0 || n >= NONE as usize {
+            return Err(SnapshotError::Corrupt("entry count"));
         }
+        if version >= 7 {
+            out.compact(&mut c, n)?;
+        } else {
+            out.plain(&mut c, n, version)?;
+        }
+        if !c.0.is_empty() {
+            return Err(SnapshotError::Corrupt("trailing data"));
+        }
+        Ok(out)
     }
-    let order = if version >= 3 {
-        Some(c.u32s(n - 1)?)
-    } else {
-        None
-    };
-    let modified = if version >= 5 { Some(c.u32s(n)?) } else { None };
-    let mut link_ids = Vec::new();
-    if version >= 6 {
+
+    /// Versions 1 to 6.
+    fn plain(&mut self, c: &mut Cursor, n: usize, version: u16) -> Result<(), SnapshotError> {
+        self.names = c.string()?;
+        self.name_len = c.u32s(n)?;
+        self.kinds = c.take(n)?.to_vec();
+        self.parent = c.u32s(n)?;
+        self.logical = c.u64s(n)?;
+        self.on_disk = c.u64s(n)?;
+        self.files = c.u64s(n)?;
         for _ in 0..c.u32()? {
-            link_ids.push((c.u32()?, c.u64()?));
+            self.hardlink_primary.push((c.u32()?, c.u32()?));
+        }
+        if version >= 2 {
+            self.exact_names = c.exact_names()?;
+        }
+        if version >= 3 {
+            self.order = Some(c.u32s(n - 1)?);
+        }
+        self.modified = if version >= 5 { c.u32s(n)? } else { vec![0; n] };
+        if version >= 6 {
+            for _ in 0..c.u32()? {
+                self.link_ids.push((c.u32()?, c.u64()?));
+            }
+        }
+        Ok(())
+    }
+
+    /// Version 7. The sizes and file counts are still differences: see [`add_up`].
+    fn compact(&mut self, c: &mut Cursor, n: usize) -> Result<(), SnapshotError> {
+        // First, so that `n` is known to fit the file before anything is allocated.
+        self.kinds = c.take(n)?.to_vec();
+        self.name_len = (0..n).map(|_| c.var_u32()).collect::<Result<_, _>>()?;
+        self.names = c.string()?;
+        self.parent = c.steps(n)?;
+        self.order = Some(c.steps(n - 1)?);
+        self.logical = c.vars(n)?;
+        self.files = c.vars(n)?;
+        self.on_disk = c.vars(n)?;
+        for d in &mut self.on_disk {
+            *d = unzigzag(*d) as u64;
+        }
+        self.modified = c.u32s(n)?;
+        let bad = || SnapshotError::Corrupt("hardlink table");
+        let mut last = 0u32;
+        for _ in 0..c.u32()? {
+            last = last.checked_add(c.var_u32()?).ok_or_else(bad)?;
+            let primary = i64::from(last).checked_add(unzigzag(c.var()?));
+            let primary = primary
+                .and_then(|p| u32::try_from(p).ok())
+                .ok_or_else(bad)?;
+            self.hardlink_primary.push((last, primary));
+        }
+        self.exact_names = c.exact_names()?;
+        let m = c.u32()?;
+        let mut last = 0u32;
+        for _ in 0..m {
+            last = last.checked_add(c.var_u32()?).ok_or_else(bad)?;
+            self.link_ids.push((last, 0));
+        }
+        for (_, identity) in &mut self.link_ids {
+            *identity = c.u64()?;
+        }
+        Ok(())
+    }
+}
+
+/// A file's size in whole clusters.
+fn whole_clusters(logical: u64) -> u64 {
+    logical.wrapping_add(CLUSTER - 1) & !(CLUSTER - 1)
+}
+
+/// Turns the differences of version 7 into sizes and file counts. `down` has every
+/// Entry after its parent. Wrong values wrap, and [`check_sizes`] then refuses them.
+fn add_up(tree: &mut Tree, down: &[u32]) {
+    for &e in down.iter().rev() {
+        let i = e as usize;
+        if tree.kind[i] == EntryKind::File {
+            tree.on_disk[i] = tree.on_disk[i].wrapping_add(whole_clusters(tree.logical[i]));
+        }
+        let p = tree.parent[i];
+        if p != NONE {
+            let p = p as usize;
+            tree.logical[p] = tree.logical[p].wrapping_add(tree.logical[i]);
+            tree.on_disk[p] = tree.on_disk[p].wrapping_add(tree.on_disk[i]);
+            tree.files[p] = tree.files[p].wrapping_add(tree.files[i]);
         }
     }
-    if !c.0.is_empty() {
-        return Err(SnapshotError::Corrupt("trailing data"));
-    }
+}
+
+fn decode_body(body: &[u8], version: u16) -> Result<Snapshot, SnapshotError> {
+    let Columns {
+        taken_at,
+        volume,
+        names,
+        name_len,
+        kinds,
+        parent,
+        logical,
+        on_disk,
+        files,
+        hardlink_primary,
+        exact_names,
+        order,
+        modified,
+        link_ids,
+    } = Columns::read(body, version)?;
+    let n = kinds.len();
 
     let flag_mask = if version >= 4 {
         CLOUD | UNREADABLE | INCOMPLETE
@@ -258,7 +405,7 @@ fn decode_body(body: &[u8], version: u16) -> Result<Snapshot, SnapshotError> {
     tree.logical = logical;
     tree.on_disk = on_disk;
     tree.files = files;
-    tree.modified = modified.unwrap_or_else(|| vec![0; n]);
+    tree.modified = modified;
 
     match &order {
         Some(order) => link_in_order(&mut tree, &parent, order)?,
@@ -268,11 +415,25 @@ fn decode_body(body: &[u8], version: u16) -> Result<Snapshot, SnapshotError> {
             }
         }
     }
-    let mut seen = vec![false; n];
-    tree.mark_reachable(0, &mut seen);
-    if seen.iter().any(|s| !s) {
+    // Every Entry was linked once, so this ends; one in a loop is never reached.
+    let mut down: Vec<u32> = Vec::with_capacity(n);
+    down.push(0);
+    let mut at = 0;
+    while let Some(&e) = down.get(at) {
+        let mut c = tree.first_child[e as usize];
+        while c != NONE {
+            down.push(c);
+            c = tree.next_sibling[c as usize];
+        }
+        at += 1;
+    }
+    if down.len() != n {
         return Err(SnapshotError::Corrupt("entries not connected to the root"));
     }
+    if version >= 7 {
+        add_up(&mut tree, &down);
+    }
+    drop(down);
     check_sizes(&tree)?;
     let sorted = hardlink_primary.windows(2).all(|w| w[0].0 < w[1].0);
     let in_range = hardlink_primary
@@ -378,9 +539,35 @@ fn write_u32s(w: &mut impl Write, v: &[u32]) -> std::io::Result<()> {
     w.write_all(&bytes)
 }
 
-fn write_u64s(w: &mut impl Write, v: &[u64]) -> std::io::Result<()> {
-    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+fn write_vars(w: &mut impl Write, v: impl Iterator<Item = u64>) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(1 << 16);
+    for mut x in v {
+        while x >= 0x80 {
+            bytes.push(x as u8 | 0x80);
+            x >>= 7;
+        }
+        bytes.push(x as u8);
+        if bytes.len() > (1 << 16) - 16 {
+            w.write_all(&bytes)?;
+            bytes.clear();
+        }
+    }
     w.write_all(&bytes)
+}
+
+/// Each number as its difference from the one before, the first from 0.
+fn write_steps(w: &mut impl Write, v: impl Iterator<Item = i64>) -> std::io::Result<()> {
+    let mut last = 0;
+    write_vars(w, v.map(|x| zigzag(x - std::mem::replace(&mut last, x))))
+}
+
+/// Small numbers of either sign become small numbers: 0, -1, 1, -2 → 0, 1, 2, 3.
+fn zigzag(x: i64) -> u64 {
+    ((x << 1) ^ (x >> 63)) as u64
+}
+
+fn unzigzag(x: u64) -> i64 {
+    (x >> 1) as i64 ^ -((x & 1) as i64)
 }
 
 /// Bounds-checked reader over the decompressed body. Every length is checked
@@ -407,6 +594,53 @@ impl<'a> Cursor<'a> {
         let mut a = [0u8; 8];
         a.copy_from_slice(b);
         Ok(u64::from_le_bytes(a))
+    }
+
+    fn var(&mut self) -> Result<u64, SnapshotError> {
+        let mut out = 0u64;
+        for (i, &b) in self.0.iter().take(10).enumerate() {
+            out |= u64::from(b & 0x7F) << (7 * i);
+            if b < 0x80 {
+                self.0 = &self.0[i + 1..];
+                return Ok(out);
+            }
+        }
+        Err(SnapshotError::Corrupt("number"))
+    }
+
+    fn var_u32(&mut self) -> Result<u32, SnapshotError> {
+        u32::try_from(self.var()?).map_err(|_| SnapshotError::Corrupt("number"))
+    }
+
+    fn vars(&mut self, n: usize) -> Result<Vec<u64>, SnapshotError> {
+        (0..n).map(|_| self.var()).collect()
+    }
+
+    /// Entry numbers written by [`write_steps`]; -1 is [`NONE`].
+    fn steps(&mut self, n: usize) -> Result<Vec<u32>, SnapshotError> {
+        let mut last = 0i64;
+        (0..n)
+            .map(|_| {
+                last = last.wrapping_add(unzigzag(self.var()?));
+                match last {
+                    -1 => Ok(NONE),
+                    _ => u32::try_from(last).map_err(|_| SnapshotError::Corrupt("number")),
+                }
+            })
+            .collect()
+    }
+
+    fn exact_names(&mut self) -> Result<Vec<(u32, Vec<u16>)>, SnapshotError> {
+        let mut out = Vec::new();
+        for _ in 0..self.u32()? {
+            let id = self.u32()?;
+            let len = (self.u32()? as usize)
+                .checked_mul(2)
+                .ok_or(SnapshotError::Corrupt("exact name length"))?;
+            let (units, _) = self.take(len)?.as_chunks();
+            out.push((id, units.iter().map(|b| u16::from_le_bytes(*b)).collect()));
+        }
+        Ok(out)
     }
 
     fn string(&mut self) -> Result<String, SnapshotError> {

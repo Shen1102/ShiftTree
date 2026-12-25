@@ -1,3 +1,5 @@
+mod fuzz;
+
 use shifttree_core::{EntryKind, RawEntry, SizeKind, Snapshot, SnapshotError, Tree, TreeBuilder};
 
 const ROOT: u64 = 5;
@@ -191,5 +193,64 @@ fn modified_times_are_kept() -> Result<(), Box<dyn std::error::Error>> {
     let back = Snapshot::read_from(bytes.as_slice())?;
     assert_eq!(back, snap);
     assert_eq!(back.tree.modified(back.tree.root()), Some(1_700_000_000));
+    Ok(())
+}
+
+#[test]
+fn files_saved_by_earlier_versions_load_the_same() {
+    for (i, tree) in fuzz::seed_trees().into_iter().enumerate() {
+        let old = fuzz::file_of(&fuzz::old_body(&tree, 7), 6);
+        let old = Snapshot::read_from(old.as_slice()).unwrap_or_else(|e| unreachable!("{i}: {e}"));
+        assert_eq!(old, Snapshot { taken_at: 7, tree }, "seed {i}");
+    }
+}
+
+/// Sizes that break the usual pattern: smaller or far larger on disk than their
+/// contents, as big as can be, and folders that take space themselves.
+#[test]
+fn unusual_sizes_and_times_survive_a_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    let mut b = TreeBuilder::new("D:", ROOT);
+    let sizes = [
+        (0, 0),
+        (1, 0),
+        (1, 4096),
+        (4096, 4096),
+        (4097, 8192),
+        (1 << 40, 65_536),
+        (10, 1 << 50),
+        (u64::MAX / 4, u64::MAX / 4),
+    ];
+    for (i, (logical, on_disk)) in sizes.into_iter().enumerate() {
+        let i = i as u64;
+        b.push(RawEntry {
+            key: 10 + i,
+            parent: ROOT,
+            name: format!("folder {i}"),
+            kind: EntryKind::Folder,
+            on_disk: 4096 * i,
+            logical: i,
+            ..RawEntry::default()
+        });
+        b.push(RawEntry {
+            key: 100 + i,
+            parent: 10 + i,
+            name: "x".repeat(1 + 40 * i as usize),
+            logical,
+            on_disk,
+            modified: if i.is_multiple_of(2) {
+                u32::MAX - i as u32
+            } else {
+                0
+            },
+            ..RawEntry::default()
+        });
+    }
+    let snap = Snapshot {
+        taken_at: u64::MAX,
+        tree: b.finish()?,
+    };
+    let mut bytes = Vec::new();
+    snap.write_to(&mut bytes)?;
+    assert_eq!(Snapshot::read_from(bytes.as_slice())?, snap);
     Ok(())
 }
