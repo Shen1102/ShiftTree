@@ -1,27 +1,21 @@
 <script lang="ts">
   // The Duplicates tab: files with the same content in the scan, biggest savings
   // first. Found by size and a quick fingerprint ("Probable"); "Check every byte"
-  // makes a group exact. Ticked copies go to the Review screen to be deleted; one copy
-  // of each file always stays.
+  // makes a group exact. It only shows: ShiftTree deletes nothing.
   import { onMount, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { Snippet } from "svelte";
   import * as api from "./api";
-  import { formatAgo, formatBytes, formatCount, type DupFile, type Duplicates, type Keep, type Risk } from "./api";
-  import { canTickCopy, stillTicked } from "./copies";
+  import { formatAgo, formatBytes, formatCount, type Duplicates, type Risk } from "./api";
 
   interface Props {
     /** Changes whenever the scan changes; results are then cleared. */
     version: { version: number };
     onselect: (id: number) => void;
     onreveal: (id: number) => void;
-    /** Whether anything is ticked, which ties the page to these ids. */
-    onticks: (any: boolean) => void;
-    /** Opens the Review screen for these copies. */
-    onreview: (ids: number[]) => void;
     tabs: Snippet;
   }
-  let { version, onselect, onreveal, onticks, onreview, tabs }: Props = $props();
+  let { version, onselect, onreveal, tabs }: Props = $props();
 
   const SIZES = [
     { label: "1 MB", bytes: 1 << 20 },
@@ -38,54 +32,13 @@
   let checking = $state<number | null>(null);
   const open = new SvelteSet<number>();
 
-  const KEEP: { rule: Keep; label: string }[] = [
-    { rule: "outside-downloads", label: "outside Downloads" },
-    { rule: "oldest", label: "the oldest" },
-    { rule: "newest", label: "the newest" },
-    { rule: "shortest-path", label: "shortest path" },
-  ];
   const RISK: Record<Risk, string> = { safe: "Safe", caution: "Caution", "dont-touch": "Don't touch" };
-  const savedKeep = localStorage.getItem("dupes.keep");
-  let keep = $state<Keep>(KEEP.find((k) => k.rule === savedKeep)?.rule ?? "outside-downloads");
-  $effect(() => localStorage.setItem("dupes.keep", keep));
-
-  let ticked = $state<ReadonlySet<number>>(new Set());
-  let tickNote = $state("");
-  const anyTicked = $derived(ticked.size > 0);
-  $effect(() => {
-    onticks(anyTicked);
-    return () => onticks(false);
-  });
-  const total = $derived(
-    (data?.groups ?? []).flatMap((g) => g.files).reduce((n, f) => n + (ticked.has(f.row.id) ? f.row.onDisk : 0), 0),
-  );
-
-  async function tickExtras() {
-    tickNote = "";
-    const mine = version.version;
-    try {
-      const ids = await api.extraCopies(mine, keep);
-      if (mine !== version.version) return; // these ids are from before
-      ticked = new Set(ids);
-      if (ticked.size === 0) tickNote = "Nothing to tick: a project or program may need each of these copies. Open a group to choose yourself.";
-    } catch (e) {
-      failed = String(e);
-    }
-  }
-  function toggleCopy(f: DupFile) {
-    const next = new Set(ticked);
-    if (!next.delete(f.row.id)) next.add(f.row.id);
-    ticked = next;
-  }
-
   let request = 0;
   // Show what was last found in this scan (the tab may have been switched away).
   $effect(() => {
     void version;
     // The same groups stay open; their places in the list may change.
     const wasOpen = untrack(() => new Set((data?.groups ?? []).filter((g) => open.has(g.index)).map((g) => g.files[0].path)));
-    ticked = new Set(); // ids change with every scan and delete
-    tickNote = "";
     const mine = ++request;
     api
       .duplicates()
@@ -108,8 +61,6 @@
     failed = "";
     progress = { done: 0, total: 0 };
     open.clear();
-    ticked = new Set();
-    tickNote = "";
     try {
       data = await api.findDuplicates(minSize);
     } catch (e) {
@@ -124,7 +75,6 @@
     const ids = new Set(data?.groups.find((g) => g.index === index)?.files.map((f) => f.row.id));
     try {
       data = await api.confirmDuplicates(version.version, index);
-      ticked = stillTicked(data.groups, ticked);
       open.clear(); // the groups may have moved
       for (const g of data.groups) if (g.files.some((f) => ids.has(f.row.id))) open.add(g.index);
     } catch (e) {
@@ -176,16 +126,6 @@
           {formatCount(data.count)} {data.count === 1 ? "group" : "groups"}{data.probable ? " · some only probable" : ""}{data.cancelled ? " · stopped early" : ""}
         </p>
       </div>
-      <div class="controls keep">
-        <label>
-          Keep
-          <select bind:value={keep}>
-            {#each KEEP as k (k.rule)}<option value={k.rule}>{k.label}</option>{/each}
-          </select>
-        </label>
-        <button class="secondary" title="Copies a project or program may need are left for you to tick" onclick={tickExtras}>Tick the rest</button>
-      </div>
-      {#if tickNote}<p class="note">{tickNote}</p>{/if}
       {#each data.groups as g (g.index + ":" + g.files[0].row.id)}
         <div class="trow">
           <button class="chevron" class:open={open.has(g.index)} aria-label={open.has(g.index) ? "Hide copies" : "Show copies"} onclick={() => toggle(g.index)}>
@@ -208,16 +148,7 @@
             <ul>
               {#each g.files as f (f.row.id)}
                 <li class="irow">
-                  <input
-                    type="checkbox"
-                    class="tick"
-                    aria-label={`Delete ${f.path}`}
-                    title={f.risk === "dont-touch" ? (f.why ?? "") : canTickCopy(g.files, ticked, f) ? "Delete this copy" : "One copy always stays"}
-                    checked={ticked.has(f.row.id)}
-                    disabled={!canTickCopy(g.files, ticked, f)}
-                    onchange={() => toggleCopy(f)}
-                  />
-                  <button class="item" title={f.path} onclick={() => onselect(f.row.id)} ondblclick={() => onreveal(f.row.id)}>
+                  <button class="item" title={`${f.path}\nDouble-click to show it in Explorer`} onclick={() => onselect(f.row.id)} ondblclick={() => onreveal(f.row.id)}>
                     <span class="iname">{f.row.name}</span>
                     <span class="iwhere">{folderOf(f.path, f.row.name)}{f.modified ? ` · changed ${formatAgo(f.modified)}` : ""}</span>
                     {#if f.risk !== "safe"}<span class="iwarn"><span class="badge">{RISK[f.risk]}</span> {f.why}</span>{/if}
@@ -231,15 +162,6 @@
       {#if data.count > data.groups.length}<p class="note">and {formatCount(data.count - data.groups.length)} smaller groups</p>{/if}
     {/if}
   </div>
-  {#if ticked.size > 0 && !running}
-    <div class="foot">
-      <span>{formatCount(ticked.size)} {ticked.size === 1 ? "copy" : "copies"} · <strong>{formatBytes(total)}</strong></span>
-      <span class="foot-actions">
-        <button class="link" onclick={() => (ticked = new Set())}>Clear</button>
-        <button class="primary" disabled={checking !== null} onclick={() => onreview([...ticked])}>Review…</button>
-      </span>
-    </div>
-  {/if}
 </aside>
 
 <style>
@@ -420,53 +342,15 @@
     list-style: none;
   }
 
-  .keep {
-    margin: 0 var(--space-1) var(--space-2);
-    white-space: nowrap;
-  }
-
   .irow {
     display: flex;
     align-items: flex-start;
-  }
-
-  .tick {
-    flex: none;
-    margin: 6px 2px 0 4px;
-    accent-color: var(--accent);
   }
 
   .iwarn {
     margin-top: 2px;
     color: var(--text-2);
     font-size: var(--text-xs);
-  }
-
-  .foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    flex: none;
-    padding: var(--space-2) var(--space-3);
-    border-top: 1px solid var(--border);
-    background: var(--surface-2);
-    font-size: var(--text-sm);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .foot-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-  }
-
-  .link {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--accent);
-    font-size: var(--text-sm);
   }
 
   .item {

@@ -241,3 +241,16 @@ fn the_newest_snapshot_can_carry_a_note_for_the_next_scan() -> Result<(), Box<dy
     assert_eq!(store.note(&second), None);
     Ok(())
 }
+
+#[test]
+fn by_default_a_scan_and_the_one_before_it_are_kept() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = LocalSnapshotStore::open(dir.path(), Retention::default())?;
+    for t in 1..=4 {
+        store.save(&snap("C:", t)?)?;
+        store.save(&snap("D:", t)?)?;
+    }
+    assert_eq!(times(&store, "C:")?, [4, 3]);
+    assert_eq!(times(&store, "D:")?, [4, 3]);
+    Ok(())
+}

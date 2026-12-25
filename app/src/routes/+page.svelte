@@ -10,18 +10,16 @@
   import TypesPanel from "$lib/TypesPanel.svelte";
   import FilteredRows from "$lib/FilteredRows.svelte";
   import CleanupPanel from "$lib/CleanupPanel.svelte";
-  import ReviewDialog from "$lib/ReviewDialog.svelte";
   import SavedScans from "$lib/SavedScans.svelte";
   import ChangesNotice from "$lib/ChangesNotice.svelte";
   import MoreMenu from "$lib/MoreMenu.svelte";
   import Notices, { type Notice } from "$lib/Notices.svelte";
   import DuplicatesPanel from "$lib/DuplicatesPanel.svelte";
-  import type { Picks } from "$lib/picks";
   import { pace, START } from "$lib/live";
   import { GROUPS } from "$lib/treemap";
   import { tick } from "svelte";
   import * as api from "$lib/api";
-  import { formatBytes, formatCount, formatDuration, sizeOf, type Drive, type Listing, type PreviewRow, type Row, type ScanSummary, type SizeMode, type Described, type FileFilter, AGES, type CleanupGroup, type Deleted, type Review, type Changes, type SavedScan, formatAgo } from "$lib/api";
+  import { formatBytes, formatCount, formatDuration, sizeOf, type Drive, type Listing, type PreviewRow, type Row, type ScanSummary, type SizeMode, type Described, type FileFilter, AGES, type CleanupGroup, type Changes, type SavedScan, formatAgo } from "$lib/api";
 
   type Phase = "start" | "scanning" | "results";
 
@@ -91,31 +89,12 @@
   let exportNote = $state("");
   let exporting = $state(false);
 
-  /** What the Review screen is showing, if it is open. */
-  let reviewing = $state<{ load: (limit: number) => Promise<Review>; remove: () => Promise<Deleted> } | null>(null);
-  function openReview(picks: Picks) {
-    if (!current || !summary) return;
-    const { version } = summary;
-    const keep = [current.folder.id, selected ?? current.folder.id];
-    reviewing = { load: (limit) => api.review(version, picks, limit), remove: () => api.deletePicked(version, picks, keep) };
-  }
-  function openCopiesReview(ids: number[]) {
-    if (!current || !summary) return;
-    const { version } = summary;
-    const keep = [current.folder.id, selected ?? current.folder.id];
-    reviewing = {
-      load: (limit) => api.reviewCopies(version, ids, limit),
-      remove: () => api.deleteCopies(version, ids, keep),
-    };
-  }
-
   // Live updates: off unless asked for (remembered).
   let live = $state(localStorage.getItem("live") === "1");
   $effect(() => localStorage.setItem("live", live ? "1" : "0"));
   /** Why they stopped; a rescan or the button starts them again. */
   let liveNote = $state("");
   let liveAt = $state("");
-  let ticks = $state(false);
   /** New ids are on their way: a click now would be about the old ones. */
   let swapping = $state(false);
   /** A saved scan was just opened, and what changed since is being read. */
@@ -126,22 +105,19 @@
     let on = true;
     let p = START;
     const look = async () => {
-      // Ticks and the Review screen are about the ids on screen.
-      if (!ticks && !reviewing) {
-        const started = performance.now();
-        try {
-          const found = await api.lookForChanges();
-          p = pace(p, found, performance.now() - started);
-          if (found.state === "ready") {
-            if (on && !ticks && !reviewing) await showChanges();
-            else await api.forgetChanges();
-          } else if (found.state === "same") nothingNew();
-          if (on && found.state !== "failed") liveAt = new Date().toLocaleTimeString();
-        } catch (e) {
-          p = pace(p, { state: "failed", reason: String(e) }, performance.now() - started);
-        }
-        if (on && p.stopped) liveNote = p.stopped;
+      const started = performance.now();
+      try {
+        const found = await api.lookForChanges();
+        p = pace(p, found, performance.now() - started);
+        if (found.state === "ready") {
+          if (on) await showChanges();
+          else await api.forgetChanges();
+        } else if (found.state === "same") nothingNew();
+        if (on && found.state !== "failed") liveAt = new Date().toLocaleTimeString();
+      } catch (e) {
+        p = pace(p, { state: "failed", reason: String(e) }, performance.now() - started);
       }
+      if (on && p.stopped) liveNote = p.stopped;
       if (on) timer = setTimeout(look, p.wait);
     };
     let timer = setTimeout(look, p.wait);
@@ -165,11 +141,7 @@
       const found = await api.lookForChanges();
       if (summary?.version !== version || phase !== "results") return;
       if (found.state === "same") nothingNew(Math.round(performance.now() - started));
-      else if (found.state === "ready") {
-        // Ticks and the Review screen are about the ids on screen.
-        if (ticks || reviewing) await api.forgetChanges();
-        else await showChanges();
-      }
+      else if (found.state === "ready") await showChanges();
     } catch {
       // It stays the saved scan, and says so.
     } finally {
@@ -208,29 +180,6 @@
       error = String(e);
     } finally {
       swapping = false;
-    }
-  }
-  /** Items went to the Recycle Bin: the scan was updated without them, with new ids. */
-  async function afterDelete(d: Deleted) {
-    if (!summary) return;
-    const [folder, sel] = d.keep;
-    ruleFilter = null;
-    expanded.clear();
-    try {
-      const root = await api.describe(summary.rootId);
-      const free = d.drives.find((x) => summary?.path.toUpperCase().startsWith(x.root.toUpperCase()));
-      summary = {
-        ...summary,
-        version: d.version,
-        onDisk: root.row.onDisk,
-        logical: root.row.logical,
-        files: root.row.files,
-        driveFree: summary.driveFree != null && free ? free.freeAfter : summary.driveFree,
-      };
-      current = await api.children(folder ?? summary.rootId, mode);
-      selected = sel != null && sel !== folder ? sel : null;
-    } catch (e) {
-      error = String(e);
     }
   }
   $effect(() => {
@@ -841,8 +790,6 @@
             version={summary}
             onselect={selectAnywhere}
             onreveal={(id) => api.reveal(id).catch((e) => (error = String(e)))}
-            onticks={(any) => (ticks = any)}
-            onreview={openCopiesReview}
             tabs={sideTabs}
           />
         {:else}
@@ -851,8 +798,6 @@
             rule={ruleFilter?.rule ?? null}
             onfilter={pickRule}
             onselect={selectAnywhere}
-            onticks={(any) => (ticks = any)}
-            onreview={openReview}
             tabs={sideTabs}
           />
         {/if}
@@ -903,15 +848,6 @@
       </div>
     {/if}
     </div>
-  {/if}
-
-  {#if reviewing}
-    <ReviewDialog
-      load={reviewing.load}
-      remove={reviewing.remove}
-      ondeleted={afterDelete}
-      onclose={() => (reviewing = null)}
-    />
   {/if}
 
   {#if error}

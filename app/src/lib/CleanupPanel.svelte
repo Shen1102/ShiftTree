@@ -1,12 +1,11 @@
 <script lang="ts">
   // The Cleanup tab: what the Cleanup Rules found in the whole scan, by rule, biggest
   // first. Clicking a rule shows only its items in the treemap and list; clicking an
-  // item selects it. Ticked rules and items go to the Review screen to be deleted.
+  // item selects it. It only shows: ShiftTree deletes nothing.
   import { SvelteSet } from "svelte/reactivity";
-  import { untrack, type Snippet } from "svelte";
+  import type { Snippet } from "svelte";
   import * as api from "./api";
   import { formatAgo, formatBytes, formatCount, type Cleanup, type CleanupGroup, type Risk } from "./api";
-  import { canTick, emptyPicks, isTicked, toggleItem, toggleRule, type Picks } from "./picks";
 
   interface Props {
     /** Changes whenever a new scan replaces the old one. */
@@ -15,42 +14,11 @@
     rule: string | null;
     onfilter: (g: CleanupGroup | null) => void;
     onselect: (id: number) => void;
-    /** Whether anything is ticked, which ties the page to these ids. */
-    onticks: (any: boolean) => void;
-    /** Opens the Review screen for what is ticked. */
-    onreview: (picks: Picks) => void;
     /** The panel's tabs, shown in its header. */
     tabs: Snippet;
   }
 
-  let { version, rule, onfilter, onselect, onticks, onreview, tabs }: Props = $props();
-
-  let picks = $state<Picks>(emptyPicks());
-  let ticked = $state<{ count: number; size: number; drive: { root: string; free: number } | null }>({
-    count: 0,
-    size: 0,
-    drive: null,
-  });
-  let tickRequest = 0;
-  const anyTicked = $derived(picks.rules.length > 0 || picks.add.length > 0);
-  $effect(() => {
-    onticks(anyTicked);
-    return () => onticks(false);
-  });
-  $effect(() => {
-    const p = $state.snapshot(picks);
-    const mine = ++tickRequest;
-    if (!p.rules.length && !p.add.length) {
-      ticked = { count: 0, size: 0, drive: null };
-      return;
-    }
-    api
-      .review(untrack(() => version.version), p, 0)
-      .then(
-        (r) => mine === tickRequest && (ticked = { count: r.count, size: r.safe + r.caution, drive: r.drives[0] ?? null }),
-      )
-      .catch((e) => mine === tickRequest && (failed = String(e)));
-  });
+  let { version, rule, onfilter, onselect, tabs }: Props = $props();
 
   let data = $state<Cleanup | null>(null);
   let failed = $state("");
@@ -61,7 +29,6 @@
 
   $effect(() => {
     void version;
-    picks = emptyPicks(); // ids change with every scan and delete
     const mine = ++request;
     busy = true;
     api
@@ -109,7 +76,7 @@
       {#if data.ruleError}<p class="rule-error">{data.ruleError}</p>{/if}
       <div class="totals">
         {#if free > 0}
-          <p class="free"><strong>{formatBytes(free)}</strong> can be freed</p>
+          <p class="free"><strong>{formatBytes(free)}</strong> could be freed</p>
           <p class="split">
             <span class="badge safe">Safe</span> {formatBytes(data.safe)}
             {#if data.caution > 0}<span class="badge caution">Caution</span> {formatBytes(data.caution)}{/if}
@@ -120,20 +87,10 @@
         {#if data.tools > 0}
           <p class="tools">{formatBytes(data.tools)} more via Windows' and programs' own tools</p>
         {/if}
+        {#if data.groups.length > 0}<p class="tools">ShiftTree only shows these. It never deletes or changes your files.</p>{/if}
       </div>
       {#each data.groups as g (g.rule)}
         <div class="trow group" class:on={rule === g.rule} class:dim={g.risk === "dont-touch"}>
-          {#if canTick(g) && g.risk === "safe"}
-            <input
-              type="checkbox"
-              class="tick"
-              aria-label={`Delete the safe items of ${g.name}`}
-              checked={picks.rules.includes(g.rule)}
-              onchange={() => (picks = toggleRule(picks, g))}
-            />
-          {:else}
-            <span class="tick-space" title={g.command ? "Freed by its own tool, not by ShiftTree" : g.risk === "caution" ? "Open it and tick items one by one" : "Shown only to explain the space"}></span>
-          {/if}
           <button
             class="chevron"
             class:open={open.has(g.rule)}
@@ -166,15 +123,6 @@
             <ul class="items">
               {#each g.items as item (item.row.id)}
                 <li class="irow">
-                  {#if canTick(g) && item.risk !== "dont-touch"}
-                    <input
-                      type="checkbox"
-                      class="tick"
-                      aria-label={`Delete ${item.row.name}`}
-                      checked={isTicked(picks, g, { id: item.row.id, risk: item.risk })}
-                      onchange={() => (picks = toggleItem(picks, g, { id: item.row.id, risk: item.risk }))}
-                    />
-                  {/if}
                   <button class="item" title={item.path} onclick={() => onselect(item.row.id)}>
                     <span class="iname">{item.row.name}</span>
                     <span class="isize">{formatBytes(item.row.onDisk)}</span>
@@ -192,22 +140,6 @@
       {/each}
     {/if}
   </div>
-  {#if ticked.count > 0}
-    <div class="foot">
-      <span>
-        {formatCount(ticked.count)} {ticked.count === 1 ? "item" : "items"} · <strong>{formatBytes(ticked.size)}</strong>
-        {#if ticked.drive}
-          <span class="after" title="Free space now, and once the Recycle Bin is emptied">
-            {ticked.drive.root.replace(/\\$/, "")} {formatBytes(ticked.drive.free)} → {formatBytes(ticked.drive.free + ticked.size)} free
-          </span>
-        {/if}
-      </span>
-      <span class="foot-actions">
-        <button class="link" onclick={() => (picks = emptyPicks())}>Clear</button>
-        <button class="primary" onclick={() => onreview($state.snapshot(picks))}>Review…</button>
-      </span>
-    </div>
-  {/if}
 </aside>
 
 <style>
@@ -475,53 +407,6 @@
     margin-top: 2px;
     color: var(--text-2);
     font-size: var(--text-xs);
-  }
-
-  .tick {
-    flex: none;
-    align-self: center;
-    margin: 0 2px 0 4px;
-    accent-color: var(--accent);
-  }
-
-  .tick-space {
-    flex: none;
-    width: 19px;
-  }
-
-  .irow {
-    display: flex;
-    align-items: flex-start;
-  }
-
-  .irow .tick {
-    align-self: flex-start;
-    margin-top: 6px;
-  }
-
-  .foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    flex: none;
-    padding: var(--space-2) var(--space-3);
-    border-top: 1px solid var(--border);
-    background: var(--surface-2);
-    font-size: var(--text-sm);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .after {
-    display: block;
-    color: var(--text-2);
-    font-size: var(--text-xs);
-  }
-
-  .foot-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
   }
 
   .more {

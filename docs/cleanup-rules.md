@@ -1,7 +1,7 @@
 # Cleanup Rules
 
 A Cleanup Rule recognises a kind of reclaimable location and says how safe deleting
-it is. ShiftTree's own rules are in `crates/rules/rules/builtin.toml`. Your own go in
+it is. ShiftTree only shows what it finds and deletes nothing itself. Its own rules are in `crates/rules/rules/builtin.toml`. Your own go in
 `rules.toml` in ShiftTree's data folder, in the same format; a rule with the same `id`
 as a built-in one replaces it (set `risk = "dont-touch"` to stop it being suggested
 for deleting). A mistake in your file is reported with its line, and the built-in
@@ -33,8 +33,8 @@ How matches are treated:
 - Protected Paths win: a match on a Forbidden path is dropped. A match on a Caution
   path (such as AppData or Program Files) becomes at least Caution, unless the rule
   names its location with `under`: a rule aimed at one place knows it better than the
-  general warning. Rules with a `command`, and Don't Touch rules, are never deleted
-  by ShiftTree, so Protected Paths do not limit them.
+  general warning. Rules with a `command`, and Don't Touch rules, are not for deleting
+  by hand, so Protected Paths do not limit them.
 - A Safe match inside a git repository becomes Caution until it is checked that git
   does not track it.
 - Matches with nothing on disk (for example cloud-only files) are skipped.
@@ -56,7 +56,7 @@ AppData\Roaming, and suggests one only when all of this holds:
 - No other rule found something in it, and all of it could be read.
 
 It needs a Scan of the whole drive, and the list of installed programs. The suggestions
-are always at least Caution, so each has to be ticked by itself. To turn the rule off,
+are always at least Caution: look at each one yourself. To turn the rule off,
 give a rule with the id `app-leftovers` in your `rules.toml` without `unowned`.
 
 ## How the Cleanup tab orders things

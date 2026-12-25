@@ -122,7 +122,7 @@ Where ShiftTree keeps saved Snapshots, remembered file fingerprints and the user
 _Avoid_: app data, profile folder
 
 **Retention**:
-The rule that decides which Snapshots are deleted automatically (oldest first, beyond 10 per Volume or 2 GB total).
+The rule that decides which Snapshots are deleted automatically (oldest first, beyond 2 per Volume or 512 MB total).
 _Avoid_: Cleanup, pruning
 
 **Comparison**:
@@ -152,7 +152,7 @@ An Entry matched by a Cleanup Rule, shown to the user as reclaimable space in th
 _Avoid_: Recommendation, finding
 
 **Safe Delete**:
-Moving the items the user confirmed to the Recycle Bin, each checked again just before it goes; never a permanent delete.
+Moving the items the user confirmed to the Recycle Bin, each checked again just before it goes; never a permanent delete. Not in the app for now: ShiftTree only reads (ADR 0009).
 _Avoid_: purge, wipe, erase
 
 **Review**:

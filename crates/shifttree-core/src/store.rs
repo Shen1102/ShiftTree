@@ -28,9 +28,10 @@ pub struct Retention {
 
 impl Default for Retention {
     fn default() -> Self {
+        // The newest to open, and the one before it to compare with: nothing shows more.
         Self {
-            per_volume: 10,
-            total_bytes: 2 << 30,
+            per_volume: 2,
+            total_bytes: 512 << 20,
         }
     }
 }

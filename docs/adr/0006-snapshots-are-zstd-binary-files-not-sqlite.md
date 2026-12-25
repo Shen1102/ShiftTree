@@ -17,3 +17,7 @@ Opening a saved Scan is instant and makes no full rescan by itself (reading only
 A scan of a 2.5-million-item system drive took 35.0 MB, a third of it for numbers that follow from others. Version 7 stores differences from what can be worked out: folder sizes and file counts from their contents, a file's size on disk from its size in whole 4 KB clusters, parents and display order from the Entry before. The same scan takes 22.3 MB (36% less) and saves and loads as fast as before. Display order is still stored (1.5 MB) rather than sorted again on loading, which would take 0.2 s more. Names are now half of the file; storing each different name once saved nothing beyond letting zstd look 32 MB back for repeats.
 
 Versions 1 to 6 still load; the tests keep a writer for version 6 to prove it. The checks on damaged files are the same for all versions.
+
+## Amendment (2026-12-25): two per place
+
+Retention is 2 Snapshots per Volume and 512 MB in total, down from 10 and 2 GB. The app opens the newest one and compares with the one before it; nothing shows older ones, so they only took space (a drive of 9.5 million items takes 93 MB each time). `shifttree-cli --save` writes files of the user's own, which are never deleted.

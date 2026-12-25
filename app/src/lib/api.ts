@@ -1,5 +1,4 @@
 // Typed wrappers over the Rust commands in src-tauri/src/lib.rs. The UI only renders these.
-import type { Picks } from "./picks";
 import type { Looked } from "./live";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -58,7 +57,7 @@ export interface Listing {
 }
 
 export interface ScanSummary {
-  /** Which results the ids are from; whatever deletes must say so. */
+  /** Which results the ids are from; whatever uses them later must say so. */
   version: number;
   /** Live updates can go on from here. */
   canUpdate: boolean;
@@ -182,53 +181,6 @@ export interface Cleanup {
 }
 /** What the Cleanup Rules found in the whole scan. */
 export const cleanup = () => invoke<Cleanup>("cleanup");
-
-export interface ReviewItem {
-  row: Row;
-  path: string;
-  risk: Risk;
-  /** The Cleanup Rule's id. */
-  rule: string;
-  warnings: string[];
-  /** For a duplicate: a copy that stays. */
-  stays: string | null;
-}
-export interface Review {
-  count: number;
-  safe: number;
-  caution: number;
-  /** The largest items, biggest first (as many as asked for). */
-  items: ReviewItem[];
-  drives: { root: string; free: number }[];
-}
-/** Exactly what deleting these ticks would move; with `limit` 0 just the totals. */
-export const review = (version: number, picks: Picks, limit: number) =>
-  invoke<Review>("review", { version, picks, limit });
-
-export interface DeletedItem {
-  path: string;
-  name: string;
-  outcome: "moved" | "skipped" | "failed";
-  reason: string;
-  size: number;
-}
-export interface Deleted {
-  /** The results without them, which `keep` is about. */
-  version: number;
-  items: DeletedItem[];
-  moved: number;
-  movedCount: number;
-  drives: { root: string; freeBefore: number; freeAfter: number; binBytes: number; binItems: number }[];
-  cancelled: boolean;
-  /** The new ids of the ids passed as `keep` (null where deleted). */
-  keep: (number | null)[];
-}
-/** Moves the ticked items to the Recycle Bin, each checked again first. */
-export const deletePicked = (version: number, picks: Picks, keep: number[]) =>
-  invoke<Deleted>("delete_picked", { version, picks, keep });
-export const cancelDelete = () => invoke<void>("cancel_delete");
-export const onDeleteProgress = (f: (p: { done: number; total: number }) => void): Promise<UnlistenFn> =>
-  listen<{ done: number; total: number }>("delete-progress", (e) => f(e.payload));
 
 /** A file-type filter: a group (index into GROUPS), optionally one extension ("" = none). */
 export interface TypeFilter {
@@ -400,15 +352,5 @@ export const cancelDuplicates = () => invoke<void>("cancel_duplicates");
 /** Compares every byte of one group; returns the whole list again. */
 export const confirmDuplicates = (version: number, index: number) =>
   invoke<Duplicates>("confirm_duplicates", { version, index });
-/** Which copy of each group stays. */
-export type Keep = "outside-downloads" | "oldest" | "newest" | "shortest-path";
-/** The copies in the listed groups that a keep rule would delete (never ones that need care). */
-export const extraCopies = (version: number, keep: Keep) => invoke<number[]>("extra_copies", { version, keep });
-/** Exactly what deleting these copies would move. */
-export const reviewCopies = (version: number, ids: number[], limit: number) =>
-  invoke<Review>("review_copies", { version, ids, limit });
-/** Moves copies to the Recycle Bin, each compared byte for byte with one that stays first. */
-export const deleteCopies = (version: number, ids: number[], keep: number[]) =>
-  invoke<Deleted>("delete_copies", { version, ids, keep });
 export const onDupesProgress = (f: (p: { done: number; total: number }) => void): Promise<UnlistenFn> =>
   listen<{ done: number; total: number }>("dupes-progress", (e) => f(e.payload));
