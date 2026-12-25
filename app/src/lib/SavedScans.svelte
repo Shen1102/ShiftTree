@@ -77,7 +77,7 @@
 
 <style>
   .recent {
-    width: min(720px, 100%);
+    width: 100%;
   }
 
   h2 {
@@ -88,24 +88,27 @@
   }
 
   ul {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
     margin: 0;
-    padding: 0;
+    padding: var(--space-1);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow);
     list-style: none;
   }
 
   .saved {
     display: flex;
-    align-items: baseline;
-    gap: var(--space-2);
-    max-width: 340px;
-    padding: var(--space-1) var(--space-3);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--surface);
-    box-shadow: var(--shadow);
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    width: 100%;
+    height: 34px;
+    padding: 0 var(--space-3);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    text-align: left;
   }
 
   .saved:hover {

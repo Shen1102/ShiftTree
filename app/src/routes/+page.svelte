@@ -13,6 +13,8 @@
   import ReviewDialog from "$lib/ReviewDialog.svelte";
   import SavedScans from "$lib/SavedScans.svelte";
   import ChangesNotice from "$lib/ChangesNotice.svelte";
+  import MoreMenu from "$lib/MoreMenu.svelte";
+  import Notices, { type Notice } from "$lib/Notices.svelte";
   import DuplicatesPanel from "$lib/DuplicatesPanel.svelte";
   import type { Picks } from "$lib/picks";
   import { pace, START } from "$lib/live";
@@ -513,6 +515,39 @@
     goUp();
   }
 
+  const HOW = {
+    fast: { name: "Fast Scan", hint: "Read the drive's file table directly (admin)" },
+    walk: { name: "Walk Scan", hint: "Listed every folder one by one" },
+    update: { name: "Instant Rescan", hint: "Listed only the folders that changed since the last scan" },
+    saved: { name: "Saved scan", hint: "Opened from a saved scan; Rescan to see it as it is now" },
+  };
+
+  /** What there is to say about the results, most important first. */
+  const notices = $derived.by(() => {
+    const out: Notice[] = [];
+    const s = summary;
+    if (!s) return out;
+    if (exportNote) out.push({ key: "export", text: exportNote, action: { label: "Dismiss", run: () => (exportNote = "") } });
+    if (replayNote) out.push({ key: "replay", text: replayNote, action: { label: "Dismiss", run: () => (replayNote = "") } });
+    if (s.mode === "saved")
+      out.push({ key: "saved", text: catching ? "Looking for what changed since this scan was saved…" : "This is a saved scan; files may have changed since. Rescan to see them as they are now and what changed." });
+    if (live && liveNote) out.push({ key: "live", warn: true, text: `Live updates stopped: ${liveNote}. Rescan to go on from there.` });
+    if (s.skippedTotal > 0) {
+      const one = s.skippedTotal === 1;
+      out.push({
+        key: "skipped",
+        warn: true,
+        text: `${formatCount(s.skippedTotal)} ${one ? "folder" : "folders"} couldn't be read and ${one ? "isn't" : "aren't"} counted (marked ⚠).`,
+        action: { label: showSkipped ? "Hide" : "Show", run: () => (showSkipped = !showSkipped) },
+      });
+    }
+    if (s.damagedRecords > 0)
+      out.push({ key: "damaged", warn: true, text: `${formatCount(s.damagedRecords)} damaged ${s.damagedRecords === 1 ? "record was" : "records were"} skipped; the files they held aren't counted.` });
+    if (saveNote) out.push({ key: "save", warn: true, text: saveNote });
+    if (s.note) out.push({ key: "note", text: s.note });
+    return out;
+  });
+
   const reveal = (row: Row) => api.reveal(row.id).catch((e) => (error = String(e)));
   const used = (d: Drive) => d.total - d.free;
   const usedPct = (d: Drive) => (d.total ? (used(d) / d.total) * 100 : 0);
@@ -524,8 +559,22 @@
   {#if phase === "start"}
     <section class="start">
       <header>
-        <h1>ShiftTree</h1>
-        <p class="sub">See what is using space. Pick a drive or folder to scan.</p>
+        <div>
+          <h1>ShiftTree</h1>
+          <p class="sub">See what is using space. Pick a drive or folder to scan.</p>
+        </div>
+        <div class="start-actions">
+          {#if summary && current}
+            <button class="secondary" title={`Back to the results for ${summary.path}`} onclick={() => (phase = "results")}>
+              <svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" /></svg>
+              Back to results
+            </button>
+          {/if}
+          <button class="secondary" onclick={chooseFolder}>
+            <svg viewBox="0 0 16 16"><path d="M1.5 4.5a1 1 0 0 1 1-1h3.6l1.4 1.5h6a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" /></svg>
+            Choose folder…
+          </button>
+        </div>
       </header>
 
       <div class="drives">
@@ -541,16 +590,6 @@
         {/each}
       </div>
 
-      {#if summary && current}
-        <button class="secondary" onclick={() => (phase = "results")}>
-          <svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5" /></svg>
-          Back to the results for {summary.path}
-        </button>
-      {/if}
-      <button class="secondary" onclick={chooseFolder}>
-        <svg viewBox="0 0 16 16"><path d="M1.5 4.5a1 1 0 0 1 1-1h3.6l1.4 1.5h6a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" /></svg>
-        Choose folder…
-      </button>
       <SavedScans onopen={openSavedScan} />
       <p class="hint">Whole NTFS drives get a Fast Scan, which asks for admin rights once per launch. Folders, other drives, or a declined request use the Walk Scan.</p>
     </section>
@@ -595,127 +634,111 @@
           <button class="crumb" class:here={i === current.crumbs.length - 1} onclick={() => zoomTo(c.id)}>{c.name}</button>
         {/each}
       </nav>
-      {#if summary}
-        <span
-          class="badge"
-          class:fast={summary.mode === "fast"}
-          title={summary.mode === "fast"
-            ? "Read the drive's file table directly (admin)"
-            : summary.mode === "saved"
-              ? "Opened from a saved scan; Rescan to see it as it is now"
-              : summary.mode === "update"
-                ? "Listed only the folders that changed since the last scan"
-                : "Listed every folder one by one"}
-        >{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? `Saved ${formatAgo(summary.savedAt ?? 0)}` : summary.mode === "update" ? "Instant Rescan" : "Walk Scan"}</span>
-      {/if}
-      <div class="segmented" role="radiogroup" aria-label="Size shown">
-        <button role="radio" aria-checked={mode === "onDisk"} class:on={mode === "onDisk"} onclick={() => setMode("onDisk")}>Size on disk</button>
-        <button role="radio" aria-checked={mode === "logical"} class:on={mode === "logical"} onclick={() => setMode("logical")}>Logical size</button>
+      <div class="tools">
+        <button
+          class="tool"
+          class:on={showMap}
+          aria-pressed={showMap}
+          aria-label={VIEWS[look.view]}
+          title={`${showMap ? "Hide" : "Show"} the ${VIEWS[look.view].toLowerCase()}`}
+          onclick={() => (showMap = !showMap)}
+        >
+          <svg viewBox="0 0 16 16"><path d="M2 2.5h12v11H2zM2 8.5h12M8.5 8.5v5" /></svg>
+        </button>
+        <button
+          class="tool"
+          class:on={showTypes}
+          aria-pressed={showTypes}
+          aria-label="Side panel"
+          title={`${showTypes ? "Hide" : "Show"} the side panel (types, age, cleanup, duplicates)`}
+          onclick={() => (showTypes = !showTypes)}
+        >
+          <svg viewBox="0 0 16 16"><path d="M2 2.5h12v11H2zM9.5 2.5v11M11.3 5.5h1M11.3 8h1" /></svg>
+        </button>
+        <MoreMenu>
+          {#snippet children(close)}
+            <fieldset class="menu-group">
+              <legend>Sizes</legend>
+              <label class="menu-item"><input type="radio" name="size" checked={mode === "onDisk"} onchange={() => setMode("onDisk")} />Size on disk</label>
+              <label class="menu-item"><input type="radio" name="size" checked={mode === "logical"} onchange={() => setMode("logical")} />Logical size</label>
+            </fieldset>
+            <div class="menu-group">
+              <label class="menu-item" class:off={!summary!.canUpdate}>
+                <input
+                  type="checkbox"
+                  checked={live && !liveNote}
+                  disabled={!summary!.canUpdate}
+                  onchange={(e) => {
+                    live = e.currentTarget.checked;
+                    liveNote = "";
+                  }}
+                />
+                <span>Live<small>{summary!.canUpdate ? "Changes show up by themselves" : "Rescan first (NTFS drives only)"}</small></span>
+              </label>
+            </div>
+            <div class="menu-group">
+              <button
+                class="menu-item"
+                disabled={exporting}
+                onclick={() => {
+                  close();
+                  void exportCurrent();
+                }}
+              >
+                <span>{exporting ? "Exporting…" : "Export…"}<small>This folder's sizes, as CSV or JSON</small></span>
+              </button>
+              <button class="menu-item" onclick={() => startScan(summary!.path, true)}>
+                <span>Scan everything<small>Read every folder again, not just changes</small></span>
+              </button>
+            </div>
+          {/snippet}
+        </MoreMenu>
       </div>
-      <button
-        class="ghost maptoggle"
-        class:on={showMap}
-        aria-pressed={showMap}
-        title={`${showMap ? "Hide" : "Show"} the ${VIEWS[look.view].toLowerCase()}`}
-        onclick={() => (showMap = !showMap)}
-      >
-        <svg viewBox="0 0 16 16"><path d="M2 2.5h12v11H2zM8 2.5v11M8 8h6M2 9.5h6" /></svg>
-        {VIEWS[look.view]}
-      </button>
-      <button
-        class="ghost maptoggle"
-        class:on={showTypes}
-        aria-pressed={showTypes}
-        title={showTypes ? "Hide the side panel (file types, age, cleanup)" : "Show the side panel (file types, age, cleanup)"}
-        onclick={() => (showTypes = !showTypes)}
-      >
-        <svg viewBox="0 0 16 16"><path d="M2.5 3.5h3v3h-3zM2.5 9.5h3v3h-3zM7.5 5h6M7.5 11h6" /></svg>
-        Types
-      </button>
-      <button class="secondary" disabled={exporting} title="Save this folder's sizes as a CSV or JSON file" onclick={exportCurrent}>{exporting ? "Exporting…" : "Export…"}</button>
-      <button
-        class="ghost maptoggle"
-        class:on={live && summary.canUpdate && !liveNote}
-        aria-pressed={live}
-        disabled={!summary.canUpdate}
-        title={!summary.canUpdate
-          ? "These results can't update by themselves; Rescan first (NTFS drives only)"
-          : live
-            ? `Changes show up by themselves${liveAt ? `; last checked ${liveAt}` : ""}. Waits while items are ticked`
-            : "Keep these results up to date by themselves"}
-        onclick={() => {
-          live = liveNote ? true : !live;
-          liveNote = "";
-        }}
-      >
-        <svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v2.8h-2.8" /></svg>
-        Live
-      </button>
       <button class="secondary" onclick={() => startScan(summary!.path)}>Rescan</button>
     </header>
 
-    <section class="stats">
-      <div>
-        <span class="big">{formatBytes(sizeOf(current.folder, mode))}</span>
-        <span class="label">
-          in {current.path}{#if current.crumbs.length === 1 && summary.driveTotal != null && summary.driveFree != null}
-            {" · "}{formatBytes(summary.driveFree)} free of {formatBytes(summary.driveTotal)}{/if}
-        </span>
-      </div>
-      <div><span class="big">{formatCount(current.folder.files)}</span><span class="label">files</span></div>
-      <div><span class="big">{formatDuration(summary.elapsedMs)}</span><span class="label">{summary.mode === "fast" ? "Fast Scan" : summary.mode === "saved" ? "to open the saved scan" : summary.mode === "update" ? "Instant Rescan" : "Walk Scan"} of {formatCount(summary.entries)} items{#if summary.mode === "update"}{" · "}{summary.changedFolders === 0 ? "nothing changed" : summary.changedFolders === 1 ? "1 folder changed" : `${formatCount(summary.changedFolders)} folders changed`}{" · "}<button class="link" title="Read every folder again instead" onclick={() => startScan(summary!.path, true)}>Scan everything</button>{/if}</span></div>
+    <section class="stats" aria-label="Summary">
+      <strong>{formatBytes(sizeOf(current.folder, mode))}</strong>
+      <span>{formatCount(current.folder.files)} {current.folder.files === 1 ? "file" : "files"}</span>
+      {#if current.crumbs.length === 1 && summary.driveTotal != null && summary.driveFree != null}
+        <span>{formatBytes(summary.driveFree)} free of {formatBytes(summary.driveTotal)}</span>
+      {/if}
+      <span class="how" title={`${HOW[summary.mode].hint}. ${formatCount(summary.entries)} items`}>
+        {#if live && summary.canUpdate && !liveNote}<span class="live">Live{liveAt ? `, checked ${liveAt}` : ""}</span>{/if}
+        {#if summary.mode === "saved"}
+          Saved {formatAgo(summary.savedAt ?? 0)}
+        {:else}
+          {HOW[summary.mode].name}, {formatDuration(summary.elapsedMs)}{#if summary.mode === "update"}{", "}{summary.changedFolders === 0 ? "nothing changed" : summary.changedFolders === 1 ? "1 folder changed" : `${formatCount(summary.changedFolders)} folders changed`}{/if}
+        {/if}
+      </span>
     </section>
 
-    {#if summary.mode === "saved"}
-      <div class="notice">This is the saved scan from {formatAgo(summary.savedAt ?? 0)}; {catching ? "looking for what changed since…" : "files may have changed since. Rescan to see them as they are now and what changed."}</div>
-    {/if}
-    {#if changes}
-      <ChangesNotice {changes} base={summary.path} playing={replay != null} onplay={showMap && look.view === "treemap" ? playChanges : null} />
-      {#if replayNote}
-        <div class="notice">{replayNote}</div>
-      {/if}
-    {/if}
-    {#if saveNote}
-      <div class="notice">{saveNote}</div>
-    {/if}
-    {#if live && liveNote}
-      <div class="notice">Live updates stopped: {liveNote}. Rescan to go on from there.</div>
-    {/if}
-    {#if exportNote}
-      <div class="notice">
-        <span>{exportNote}</span>
-        <button class="link" onclick={() => (exportNote = "")}>Dismiss</button>
-      </div>
-    {/if}
-    {#if summary.note}
-      <div class="notice">{summary.note}</div>
-    {/if}
-    {#if summary.damagedRecords > 0}
-      <div class="notice">{formatCount(summary.damagedRecords)} damaged records were skipped; the files they held aren't counted.</div>
-    {/if}
-
-    {#if summary.skippedTotal > 0}
-      <div class="notice">
-        <span>{formatCount(summary.skippedTotal)} {summary.skippedTotal === 1 ? "folder" : "folders"} couldn't be read and {summary.skippedTotal === 1 ? "isn't" : "aren't"} counted (marked ⚠).</span>
-        <button class="link" onclick={() => (showSkipped = !showSkipped)}>{showSkipped ? "Hide" : "Show"}</button>
-        {#if showSkipped}
-          <ul>
-            {#each summary.skipped as s (s.path)}
-              <li>
-                <button class="link" title="Show the folder that holds it" onclick={() => showSkippedFolder(s.path)}>{s.path}</button><span class="reason"
-                  >: {s.reason}</span
-                >
-              </li>
-            {/each}
-            {#if summary.skippedTotal > summary.skipped.length}<li>…and {summary.skippedTotal - summary.skipped.length} more</li>{/if}
-          </ul>
+    {#if changes || notices.length > 0}
+      <div class="messages">
+        {#if changes}
+          <ChangesNotice {changes} base={summary.path} playing={replay != null} onplay={showMap && look.view === "treemap" ? playChanges : null} />
+        {/if}
+        {#if notices.length > 0}
+          {#snippet skippedList()}
+            <ul class="skipped">
+              {#each summary!.skipped as s (s.path)}
+                <li>
+                  <button class="link" title="Show the folder that holds it" onclick={() => showSkippedFolder(s.path)}>{s.path}</button><span class="reason"
+                    >: {s.reason}</span
+                  >
+                </li>
+              {/each}
+              {#if summary!.skippedTotal > summary!.skipped.length}<li>…and {formatCount(summary!.skippedTotal - summary!.skipped.length)} more</li>{/if}
+            </ul>
+          {/snippet}
+          <Notices {notices} detail={showSkipped ? { key: "skipped", body: skippedList } : null} />
         {/if}
       </div>
     {/if}
 
     <div class="split" bind:this={split}>
     <div class="top" bind:this={top} style:flex-basis={showMap ? `${(1 - mapShare) * 100}%` : "100%"}>
-    <div class="table" role="tree" aria-label="Folder contents">
+    <div class="table rows" role="tree" aria-label="Folder contents">
       {#if filter}
         <div class="filterbar">
           <span>Showing {filterLabel(filter)} in {current.path}{#if filtered && filtered.length >= 1000} · the largest 1,000{/if}</span>
@@ -935,9 +958,23 @@
     flex-direction: column;
     align-items: flex-start;
     gap: var(--space-5);
-    max-width: 960px;
+    max-width: 880px;
     margin: var(--space-6) auto 0;
     width: 100%;
+  }
+
+  .start header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: var(--space-3);
+    width: 100%;
+  }
+
+  .start-actions {
+    display: flex;
+    gap: var(--space-2);
   }
 
   .drives {
@@ -982,22 +1019,6 @@
   .letter {
     color: var(--text-2);
     font-weight: 400;
-  }
-
-  .badge {
-    flex: none;
-    padding: 2px var(--space-2);
-    border-radius: 999px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-2);
-    background: var(--bar-track);
-    white-space: nowrap;
-  }
-
-  .badge.fast {
-    color: var(--accent);
-    background: var(--accent-soft);
   }
 
   .kind {
@@ -1180,78 +1201,111 @@
     color: var(--text-3);
   }
 
-  .segmented {
-    display: inline-flex;
-    padding: 2px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--surface-2);
+  .tools {
+    display: flex;
+    gap: 2px;
   }
 
-  .segmented button {
-    padding: 3px var(--space-3);
+  .menu-group {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: var(--space-1) 0;
+    border: 0;
+  }
+
+  .menu-group + .menu-group {
+    border-top: 1px solid var(--border);
+  }
+
+  .menu-group legend {
+    padding: var(--space-1) var(--space-2) 2px;
+    color: var(--text-2);
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+
+  .menu-item {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    padding: 6px var(--space-2);
     border: 0;
     border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-2);
+    background: none;
+    text-align: left;
+    cursor: pointer;
   }
 
-  .segmented button.on {
-    background: var(--surface);
-    color: var(--text);
-    font-weight: 600;
-    box-shadow: var(--shadow);
+  .menu-item:hover {
+    background: var(--surface-hover);
+  }
+
+  .menu-item.off,
+  .menu-item:disabled {
+    color: var(--text-3);
+    cursor: default;
+  }
+
+  .menu-item input {
+    margin: 2px 0 0;
+    accent-color: var(--accent);
+  }
+
+  .menu-item small {
+    display: block;
+    color: var(--text-2);
+    font-size: var(--text-sm);
   }
 
   .stats {
     display: flex;
-    gap: var(--space-6);
-  }
-
-  .stats div {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .big {
-    font: 600 var(--text-xl) / 1.2 var(--font-display);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .stats .label {
+    align-items: baseline;
+    gap: var(--space-4);
     color: var(--text-2);
-    font-size: var(--text-sm);
-    overflow: hidden;
-    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
-    max-width: 420px;
   }
 
-  .notice {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    border-radius: var(--radius-md);
-    background: var(--warn-bg);
-    color: var(--warn-text);
+  .stats strong {
+    color: var(--text);
+    font: 600 var(--text-xl) / 1.2 var(--font-display);
+  }
+
+  .how {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
     font-size: var(--text-sm);
+    text-align: right;
+    text-overflow: ellipsis;
   }
 
-  .notice ul {
-    flex-basis: 100%;
+  .live {
+    margin-right: var(--space-3);
+    color: var(--accent);
+  }
+
+  .messages {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+
+  .messages > :global(* + *) {
+    border-top: 1px solid var(--border);
+  }
+
+  .skipped {
     margin: 0;
-    padding-left: var(--space-5);
-    max-height: 120px;
-    overflow: auto;
+    padding: 0;
+    list-style: none;
     font-family: var(--font-mono);
     font-size: var(--text-xs);
   }
 
-  .notice .reason {
-    opacity: 0.8;
+  .reason {
+    color: var(--text-2);
   }
 
   .link {
@@ -1288,16 +1342,6 @@
     flex-grow: 0;
     flex-shrink: 1;
     min-height: 80px;
-  }
-
-  .maptoggle {
-    gap: var(--space-1);
-    width: auto;
-    padding: 0 var(--space-2);
-  }
-
-  .maptoggle.on {
-    color: var(--accent);
   }
 
   .top {

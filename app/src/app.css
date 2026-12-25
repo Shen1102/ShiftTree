@@ -123,6 +123,32 @@ svg {
   border-radius: var(--radius-sm);
 }
 
+/* A narrow list drops the bars, then the file counts, rather than cutting columns off. */
+.rows {
+  container-type: inline-size;
+}
+
+@container (max-width: 590px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) 96px 80px 40px;
+  }
+
+  .row .bar,
+  .row .bar-head {
+    display: none;
+  }
+}
+
+@container (max-width: 400px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) 96px 40px;
+  }
+
+  .row .files {
+    display: none;
+  }
+}
+
 .row:hover {
   background: var(--surface-hover);
 }
@@ -340,6 +366,30 @@ svg {
 .primary.danger {
   border-color: var(--danger);
   background: var(--danger);
+}
+
+/* A toolbar's icon buttons; `on` for what is shown now. */
+.tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-2);
+}
+
+.tool:hover,
+.tool.open {
+  background: var(--border);
+  color: var(--text);
+}
+
+.tool.on {
+  color: var(--accent);
 }
 
 .ghost {

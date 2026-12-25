@@ -55,9 +55,6 @@
 
 <style>
   .changes {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--surface);
     font-size: var(--text-sm);
   }
 
@@ -72,7 +69,7 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
-    padding: var(--space-1) var(--space-3);
+    padding: 6px var(--space-3);
     border: 0;
     background: none;
     text-align: left;
