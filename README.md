@@ -64,9 +64,14 @@ Saved scans stay small: 34 MB for 2.6 million items. ShiftTree keeps the last tw
 
 ## Install
 
-There is no release to download yet. To build the installer, and a zip that needs no installing, see [Development](#development).
+Download from [Releases](https://github.com/Shen1102/ShiftTree/releases/latest), for 64-bit Windows:
 
-They are not code-signed, so Windows SmartScreen warns the first time you run one.
+- **`ShiftTree-<version>-setup.exe`** installs it.
+- **`ShiftTree-<version>-no-install.zip`** runs from any folder: unzip it and open `shifttree.exe`. It also holds the [command-line tool](#command-line).
+
+They are not code-signed, so Windows SmartScreen warns the first time: choose "More info", then "Run anyway". `SHA256SUMS.txt` lets you check your download.
+
+Or [build it yourself](#development).
 
 ## Command line
 
