@@ -965,7 +965,7 @@ fn treemap(
     by: String,
     width: f32,
     height: f32,
-    filter: Option<TypeFilter>,
+    filter: Option<FileFilter>,
     rule: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let tree = current_tree(&state)?;
@@ -987,7 +987,7 @@ async fn treemap_before(
     by: String,
     width: f32,
     height: f32,
-    filter: Option<TypeFilter>,
+    filter: Option<FileFilter>,
 ) -> Result<tauri::ipc::Response, String> {
     let new = tree_at(&state, version)?;
     let folder = new.entry(id).ok_or("That item is no longer in the scan")?;
@@ -1020,7 +1020,7 @@ fn sunburst(
     by: String,
     width: f32,
     height: f32,
-    filter: Option<TypeFilter>,
+    filter: Option<FileFilter>,
     rule: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let tree = current_tree(&state)?;
@@ -1038,7 +1038,7 @@ fn map_options(
     tree: &Arc<Tree>,
     by: &str,
     size: (f32, f32),
-    filter: Option<TypeFilter>,
+    filter: Option<FileFilter>,
     rule: Option<String>,
 ) -> Result<treemap::Options, String> {
     let only = rule.map(|r| {
@@ -1059,31 +1059,38 @@ fn map_options(
 fn plain_options(
     by: &str,
     (width, height): (f32, f32),
-    filter: Option<TypeFilter>,
+    filter: Option<FileFilter>,
 ) -> Result<treemap::Options, String> {
     Ok(treemap::Options {
         width: width.clamp(0.0, 16_384.0),
         height: height.clamp(0.0, 16_384.0),
         by: size_kind(by),
-        filter: filter.map(TypeFilter::into_filter).transpose()?,
+        filter: filter.map(FileFilter::into_filter).transpose()?,
         ..treemap::Options::default()
     })
 }
 
-/// A file-type filter from the page: a group (its number in `treemap::Group`), and
-/// optionally one extension in it ("" for files without one).
+/// A filter from the page: a group (its number in `treemap::Group`) and optionally one
+/// extension in it ("" for files without one), or a band of the Age tab.
 #[derive(Deserialize)]
-struct TypeFilter {
-    group: u8,
-    ext: Option<String>,
+#[serde(untagged)]
+enum FileFilter {
+    Type { group: u8, ext: Option<String> },
+    Age { age: usize },
 }
 
-impl TypeFilter {
+impl FileFilter {
     fn into_filter(self) -> Result<treemap::Filter, String> {
+        let (group, ext) = match self {
+            Self::Age { age } => {
+                return treemap::Filter::age(age, saved::now()).ok_or("Unknown age".into());
+            }
+            Self::Type { group, ext } => (group, ext),
+        };
         let group = *treemap::Group::ALL
-            .get(usize::from(self.group))
+            .get(usize::from(group))
             .ok_or("Unknown file type")?;
-        Ok(match self.ext {
+        Ok(match ext {
             None => treemap::Filter::group(group),
             Some(e) if e.is_empty() => treemap::Filter::ext(group, treemap::Ext::None),
             Some(e) => treemap::Filter::ext(group, treemap::Ext::Named(e.to_ascii_lowercase())),
@@ -1146,16 +1153,48 @@ fn types(state: State<'_, AppState>, id: u32, by: String) -> Result<Vec<GroupRow
         .collect())
 }
 
+#[derive(Serialize)]
+struct AgeRow {
+    size: u64,
+    files: u64,
+}
+
+#[derive(Serialize)]
+struct AgeRows {
+    /// Newest first; the last is files whose date is not known.
+    bands: Vec<AgeRow>,
+    folders: u64,
+}
+
+/// Space by how long ago files under folder `id` were last changed (the Age tab).
+#[tauri::command]
+fn ages(state: State<'_, AppState>, id: u32, by: String) -> Result<AgeRows, String> {
+    let tree = current_tree(&state)?;
+    let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
+    let a = treemap::ages(&tree, folder, size_kind(&by), saved::now());
+    Ok(AgeRows {
+        bands: a
+            .bands
+            .iter()
+            .map(|b| AgeRow {
+                size: b.size,
+                files: b.files,
+            })
+            .collect(),
+        folders: a.folders,
+    })
+}
+
 /// At most this many files in the filtered list.
 const FILTERED_LIMIT: usize = 1000;
 
-/// The largest files of one type under folder `id`, with their paths.
+/// The largest files a filter shows under folder `id`, with their paths.
 #[tauri::command]
-fn files_of_type(
+fn filtered_files(
     state: State<'_, AppState>,
     id: u32,
     by: String,
-    filter: TypeFilter,
+    filter: FileFilter,
 ) -> Result<Vec<Described>, String> {
     let tree = current_tree(&state)?;
     let folder = tree.entry(id).ok_or("That item is no longer in the scan")?;
@@ -2027,7 +2066,8 @@ pub fn run() {
             describe,
             ancestors,
             types,
-            files_of_type,
+            filtered_files,
+            ages,
             cleanup,
             review,
             delete_picked,

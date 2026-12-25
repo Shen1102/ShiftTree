@@ -100,6 +100,9 @@ _Avoid_: Other, misc tile
 One of the groups files are coloured and counted by (Video, Programs, Game Assets, …), decided by the file's extension.
 _Avoid_: Category, kind, format
 
+**Age**:
+How long ago a file was last changed, as Windows records it; not when it was put on this PC or last opened. The Age tab adds up the current folder's space in bands of it, and a band can be picked like a **Type Filter**.
+
 **Type Filter**:
 A File Type, or one extension within it, picked in the Types panel: the treemap shows only matching files in colour and the list shows only the largest matching files.
 _Avoid_: Search, highlight

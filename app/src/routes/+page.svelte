@@ -6,6 +6,7 @@
   import Treemap from "$lib/Treemap.svelte";
   import Sunburst from "$lib/Sunburst.svelte";
   import { look, VIEWS } from "$lib/look.svelte";
+  import AgePanel from "$lib/AgePanel.svelte";
   import TypesPanel from "$lib/TypesPanel.svelte";
   import FilteredRows from "$lib/FilteredRows.svelte";
   import CleanupPanel from "$lib/CleanupPanel.svelte";
@@ -18,7 +19,7 @@
   import { GROUPS } from "$lib/treemap";
   import { tick } from "svelte";
   import * as api from "$lib/api";
-  import { formatBytes, formatCount, formatDuration, sizeOf, type Drive, type Listing, type PreviewRow, type Row, type ScanSummary, type SizeMode, type Described, type TypeFilter, type CleanupGroup, type Deleted, type Review, type Changes, type SavedScan, formatAgo } from "$lib/api";
+  import { formatBytes, formatCount, formatDuration, sizeOf, type Drive, type Listing, type PreviewRow, type Row, type ScanSummary, type SizeMode, type Described, type FileFilter, AGES, type CleanupGroup, type Deleted, type Review, type Changes, type SavedScan, formatAgo } from "$lib/api";
 
   type Phase = "start" | "scanning" | "results";
 
@@ -45,15 +46,16 @@
 
   // The Types panel: shown or not, and its width (remembered).
   let showTypes = $state(localStorage.getItem("types.show") !== "0");
-  let typesWidth = $state(Math.min(520, Math.max(220, Number(localStorage.getItem("types.width")) || 300)));
+  let typesWidth = $state(Math.min(520, Math.max(300, Number(localStorage.getItem("types.width")) || 300)));
   let top: HTMLDivElement | undefined = $state();
   $effect(() => localStorage.setItem("types.show", showTypes ? "1" : "0"));
   $effect(() => localStorage.setItem("types.width", String(typesWidth)));
 
   // The side panel's tab (remembered).
-  type SideTab = "types" | "cleanup" | "dupes";
+  const SIDE_TABS = { types: "Types", age: "Age", cleanup: "Cleanup", dupes: "Duplicates" };
+  type SideTab = keyof typeof SIDE_TABS;
   const savedTab = localStorage.getItem("side.tab");
-  let sideTab = $state<SideTab>(savedTab === "cleanup" || savedTab === "dupes" ? savedTab : "types");
+  let sideTab = $state<SideTab>(savedTab && Object.hasOwn(SIDE_TABS, savedTab) ? (savedTab as SideTab) : "types");
   $effect(() => localStorage.setItem("side.tab", sideTab));
 
   // A Cleanup Rule picked in the Cleanup tab shows only its items, in the whole scan.
@@ -63,8 +65,8 @@
     if (g) filter = null;
   }
 
-  // A file type picked in the Types panel filters the treemap and the list.
-  let filter = $state<TypeFilter | null>(null);
+  // A file type or an age picked in the side panel filters the treemap and the list.
+  let filter = $state<FileFilter | null>(null);
   $effect(() => {
     if (filter) ruleFilter = null;
   });
@@ -238,14 +240,15 @@
     }
     const mine = ++filterRequest;
     api
-      .filesOfType(folder, by, { ...f })
+      .filteredFiles(folder, by, { ...f })
       .then((files) => {
         if (mine === filterRequest) filtered = files;
       })
       .catch((e) => (error = String(e)));
   });
-  const filterLabel = (f: TypeFilter) =>
-    f.ext == null ? `${GROUPS[f.group].name.toLowerCase()} files` : f.ext === "" ? "files without an extension" : `.${f.ext} files`;
+  const filterLabel = (f: FileFilter) =>
+    "age" in f ? (f.age === AGES.length - 1 ? "files with no known date" : `files last changed ${f.age === 0 ? "in the past month" : AGES[f.age].toLowerCase()}`)
+    : f.ext == null ? `${GROUPS[f.group].name.toLowerCase()} files` : f.ext === "" ? "files without an extension" : `.${f.ext} files`;
 
   function dragTypes(e: PointerEvent) {
     if (!top) return;
@@ -253,7 +256,7 @@
     target.setPointerCapture(e.pointerId);
     const box = top.getBoundingClientRect();
     const move = (m: PointerEvent) => {
-      typesWidth = Math.min(520, Math.max(220, box.right - m.clientX));
+      typesWidth = Math.min(520, Math.max(300, box.right - m.clientX));
     };
     const up = () => {
       target.removeEventListener("pointermove", move);
@@ -623,7 +626,7 @@
         class="ghost maptoggle"
         class:on={showTypes}
         aria-pressed={showTypes}
-        title={showTypes ? "Hide the side panel (file types, cleanup)" : "Show the side panel (file types, cleanup)"}
+        title={showTypes ? "Hide the side panel (file types, age, cleanup)" : "Show the side panel (file types, age, cleanup)"}
         onclick={() => (showTypes = !showTypes)}
       >
         <svg viewBox="0 0 16 16"><path d="M2.5 3.5h3v3h-3zM2.5 9.5h3v3h-3zM7.5 5h6M7.5 11h6" /></svg>
@@ -784,9 +787,9 @@
       ></div>
       {#snippet sideTabs()}
         <div class="sidetabs" role="tablist">
-          <button role="tab" aria-selected={sideTab === "types"} class:on={sideTab === "types"} onclick={() => (sideTab = "types")}>Types</button>
-          <button role="tab" aria-selected={sideTab === "cleanup"} class:on={sideTab === "cleanup"} onclick={() => (sideTab = "cleanup")}>Cleanup</button>
-          <button role="tab" aria-selected={sideTab === "dupes"} class:on={sideTab === "dupes"} onclick={() => (sideTab = "dupes")}>Duplicates</button>
+          {#each Object.entries(SIDE_TABS) as [tab, name] (tab)}
+            <button role="tab" aria-selected={sideTab === tab} class:on={sideTab === tab} onclick={() => (sideTab = tab as SideTab)}>{name}</button>
+          {/each}
         </div>
       {/snippet}
       <div class="typespane" style:width={`${typesWidth}px`}>
@@ -796,8 +799,18 @@
             folderSize={sizeOf(current.folder, mode)}
             {mode}
             version={summary}
-            {filter}
+            filter={filter && "group" in filter ? filter : null}
             onfilter={(f) => (filter = f)}
+            tabs={sideTabs}
+          />
+        {:else if sideTab === "age"}
+          <AgePanel
+            folderId={current.folder.id}
+            folderSize={sizeOf(current.folder, mode)}
+            {mode}
+            version={summary}
+            age={filter && "age" in filter ? filter.age : null}
+            onpick={(age) => (filter = age == null ? null : { age })}
             tabs={sideTabs}
           />
         {:else if sideTab === "dupes"}

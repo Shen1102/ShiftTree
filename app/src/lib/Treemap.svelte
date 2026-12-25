@@ -3,7 +3,7 @@
   // canvas above, hover tooltip, click to select, double-click to zoom in.
   import { onMount, untrack } from "svelte";
   import * as api from "./api";
-  import { formatAgo, formatBytes, type SizeMode, type TypeFilter } from "./api";
+  import { formatAgo, formatBytes, type SizeMode, type FileFilter } from "./api";
   import LookMenu from "./LookMenu.svelte";
   import MapTip from "./MapTip.svelte";
   import { tipFor, type Tip } from "./tips";
@@ -20,7 +20,7 @@
     version: unknown;
     selected: number | null;
     /** Only files of this type are drawn in colour (the Types panel). */
-    filter: TypeFilter | null;
+    filter: FileFilter | null;
     /** A Cleanup Rule's id: only its Suggestions are shown in colour. */
     rule?: string | null;
     onselect: (id: number) => void;

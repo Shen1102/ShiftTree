@@ -1,6 +1,6 @@
 use shifttree_core::{EntryId, EntryKind, SizeKind, Tree, UNKNOWN};
 
-use crate::breakdown::{Classes, Filter, each_under};
+use crate::breakdown::{Filter, Matcher, each_under};
 use crate::groups::{Group, group_of};
 use crate::squarify::{Rect, squarify};
 
@@ -127,18 +127,12 @@ pub(crate) fn marks_for(tree: &Tree, root: EntryId, opts: &Options) -> Option<Ve
 /// Per Entry: it is a matching file, or a folder holding one at any depth, under `root`.
 fn matching(tree: &Tree, root: EntryId, filter: &Filter) -> Vec<bool> {
     let mut marks = vec![false; tree.len()];
-    let mut classes = Classes::new(tree);
-    let mut shown: Vec<bool> = Vec::new();
+    let mut matcher = Matcher::new(tree, filter);
     each_under(tree, root, |id| {
         if tree.kind(id) != EntryKind::File {
             return;
         }
-        let c = classes.of(id) as usize;
-        while shown.len() < classes.list.len() {
-            let (g, e) = &classes.list[shown.len()];
-            shown.push(filter.matches(*g, e));
-        }
-        if !shown[c] {
+        if !matcher.matches(id) {
             return;
         }
         marks[id.index() as usize] = true;

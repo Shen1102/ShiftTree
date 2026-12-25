@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use shifttree_core::{EntryId, EntryKind, SizeKind, Tree, UNKNOWN};
 
-use crate::breakdown::Classes;
+use crate::breakdown::{Classes, Filter};
 use crate::groups::{Group, group_of};
 use crate::layout::{NO_PARENT, Options, marks_for};
 
@@ -81,11 +81,11 @@ pub fn rings(tree: &Tree, root: EntryId, opts: &Options) -> Rings {
         out = lay_out(tree, root, opts, radius, out.rings.max(1), marks.as_deref());
     }
     colour_folders(tree, root, opts.by, &mut out.arcs);
-    if let Some(f) = &opts.filter {
+    if let Some(Filter::Type { group, .. }) = opts.filter {
         // Folders lead to the files looked for, whatever else fills them.
         for a in &mut out.arcs {
             if a.kind == ArcKind::Folder && a.matched {
-                a.group = f.group as u8;
+                a.group = group as u8;
             }
         }
     }

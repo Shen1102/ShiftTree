@@ -1,5 +1,5 @@
 //! The file-type breakdown of a folder (feature 2.6) and the largest files of one
-//! type, for the Types panel and its filter.
+//! type or age, for the side panel and its filter.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -25,26 +25,60 @@ pub enum Ext {
     FolderData,
 }
 
-/// What the treemap and the list are filtered to: one group, or one extension in it.
+/// What the treemap and the list are filtered to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Filter {
-    pub group: Group,
-    pub ext: Option<Ext>,
+pub enum Filter {
+    /// One group, or one extension in it.
+    Type { group: Group, ext: Option<Ext> },
+    /// Files last changed in this time (Unix seconds, both ends included; 0 is a file
+    /// whose date is not known).
+    Changed { from: u32, to: u32 },
 }
 
 impl Filter {
     pub fn group(group: Group) -> Self {
-        Self { group, ext: None }
+        Self::Type { group, ext: None }
     }
     pub fn ext(group: Group, ext: Ext) -> Self {
-        Self {
+        Self::Type {
             group,
             ext: Some(ext),
         }
     }
-    /// Whether a file of this group and extension is shown.
-    pub fn matches(&self, group: Group, ext: &Ext) -> bool {
-        self.group == group && self.ext.as_ref().is_none_or(|e| e == ext)
+}
+
+/// Answers for one file after another whether a [`Filter`] shows it.
+pub(crate) struct Matcher<'t, 'f> {
+    filter: &'f Filter,
+    classes: Classes<'t>,
+    /// Per class of file: it is shown.
+    shown: Vec<bool>,
+}
+
+impl<'t, 'f> Matcher<'t, 'f> {
+    pub(crate) fn new(tree: &'t Tree, filter: &'f Filter) -> Self {
+        Self {
+            filter,
+            classes: Classes::new(tree),
+            shown: Vec::new(),
+        }
+    }
+
+    pub(crate) fn matches(&mut self, file: EntryId) -> bool {
+        match self.filter {
+            Filter::Changed { from, to } => {
+                (*from..=*to).contains(&self.classes.tree.modified(file).unwrap_or(0))
+            }
+            Filter::Type { group, ext } => {
+                let c = self.classes.of(file) as usize;
+                while self.shown.len() < self.classes.list.len() {
+                    let (g, e) = &self.classes.list[self.shown.len()];
+                    let shown = g == group && ext.as_ref().is_none_or(|x| x == e);
+                    self.shown.push(shown);
+                }
+                self.shown[c]
+            }
+        }
     }
 }
 
@@ -254,8 +288,7 @@ pub fn largest(
     if limit == 0 {
         return Vec::new();
     }
-    let mut classes = Classes::new(tree);
-    let mut shown: Vec<bool> = Vec::new();
+    let mut matcher = Matcher::new(tree, filter);
     // A min-heap of the best `limit` so far: (size, earlier index wins ties).
     let mut heap: BinaryHeap<Reverse<(u64, Reverse<u32>)>> = BinaryHeap::with_capacity(limit + 1);
     each_under(tree, root, |id| {
@@ -272,12 +305,7 @@ pub fn largest(
         {
             return;
         }
-        let c = classes.of(id) as usize;
-        while shown.len() < classes.list.len() {
-            let (g, e) = &classes.list[shown.len()];
-            shown.push(filter.matches(*g, e));
-        }
-        if !shown[c] {
+        if !matcher.matches(id) {
             return;
         }
         heap.push(Reverse((size, Reverse(id.index()))));

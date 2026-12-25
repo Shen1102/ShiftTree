@@ -2,6 +2,7 @@
 //! tiles too small to see merged into one "smaller items" tile per folder. The same
 //! contents can be laid out as a sunburst instead ([`rings`]).
 
+mod ages;
 mod breakdown;
 mod groups;
 mod layout;
@@ -9,6 +10,7 @@ mod rings;
 mod squarify;
 mod wire;
 
+pub use ages::{AGE_BANDS, AgeBand, Ages, ages};
 pub use breakdown::{
     Breakdown, Ext, ExtTotal, Filter, GroupTotal, MAX_EXTS, breakdown, classify, largest,
 };

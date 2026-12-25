@@ -135,14 +135,14 @@ export const treemap = (
   by: SizeMode,
   width: number,
   height: number,
-  filter: TypeFilter | null = null,
+  filter: FileFilter | null = null,
   rule: string | null = null,
 ) => invoke<ArrayBuffer>("treemap", { id, by, width, height, filter, rule });
 /** The treemap of folder `id` as the scan saved at `since` had it, with the ids of now. */
-export const treemapBefore = (version: number, since: number, id: number, by: SizeMode, width: number, height: number, filter: TypeFilter | null) =>
+export const treemapBefore = (version: number, since: number, id: number, by: SizeMode, width: number, height: number, filter: FileFilter | null) =>
   invoke<ArrayBuffer>("treemap_before", { version, since, id, by, width, height, filter });
 /** The same as a sunburst (binary, see rings.ts). */
-export const sunburst = (id: number, by: SizeMode, width: number, height: number, filter: TypeFilter | null, rule: string | null) =>
+export const sunburst = (id: number, by: SizeMode, width: number, height: number, filter: FileFilter | null, rule: string | null) =>
   invoke<ArrayBuffer>("sunburst", { id, by, width, height, filter, rule });
 
 export type Risk = "safe" | "caution" | "dont-touch";
@@ -235,6 +235,12 @@ export interface TypeFilter {
   group: number;
   ext?: string;
 }
+/** A band of the Age tab (its place in AGES). */
+export interface AgeFilter {
+  age: number;
+}
+/** What the treemap and the list are filtered to. */
+export type FileFilter = TypeFilter | AgeFilter;
 export interface ExtRow {
   /** Without the dot; empty unless kind is "named". */
   ext: string;
@@ -250,9 +256,18 @@ export interface GroupRow {
 }
 /** Space by file type under folder `id`, largest first. */
 export const types = (id: number, by: SizeMode) => invoke<GroupRow[]>("types", { id, by });
-/** The largest files (up to 1000) of one type under folder `id`. */
-export const filesOfType = (id: number, by: SizeMode, filter: TypeFilter) =>
-  invoke<Described[]>("files_of_type", { id, by, filter });
+/** How long ago files were last changed: the bands of `ages`, in its order. */
+export const AGES = ["Past month", "1 to 6 months ago", "6 to 12 months ago", "1 to 2 years ago", "2 to 5 years ago", "Over 5 years ago", "Date not known"];
+export interface Ages {
+  bands: { size: number; files: number }[];
+  /** Space folders take themselves, which has no age. */
+  folders: number;
+}
+/** Space under folder `id` by when its files were last changed. */
+export const ages = (id: number, by: SizeMode) => invoke<Ages>("ages", { id, by });
+/** The largest files (up to 1000) a filter shows under folder `id`. */
+export const filteredFiles = (id: number, by: SizeMode, filter: FileFilter) =>
+  invoke<Described[]>("filtered_files", { id, by, filter });
 export interface Described {
   row: Row;
   path: string;

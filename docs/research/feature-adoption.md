@@ -75,7 +75,7 @@ ShiftTree's Walk Scan is 2× slower than dua and uses ~5× the memory of tools t
 - **Hilbert/Moore layouts for Comparisons** — stable between Snapshots; take from the MIT HPI prototype.
 - **Compact Snapshot encoding** (delta-varint leaf blocks, interned names) before the format is frozen (disktree, eDirStat (P)).
 - ◐ (`shifttree-cli` scans, lists, exports CSV/JSON, and compares: `shifttree-cli b.snap --since a.snap`) **CLI:** `shifttree diff a.snap b.snap`, flame-graph export, `--ignore-from`, age filters; answer from the running app when possible.
-- **Views:** icicle/flame graph, sunburst with folded tails, age and size-distribution charts, age × size scatter.
+- ◐ (sunburst; the Age tab: space by when files were last changed, a click filters the map and list) **Views:** icicle/flame graph, sunburst with folded tails, age and size-distribution charts, age × size scatter.
 - **Folder scan via the MFT**; live updates on non-USN Volumes via change notifications.
 - **Leftovers of uninstalled apps**, Docker VHDX + `docker system prune` Suggestion, copy-before-delete, user-defined actions (opt-in), hand-off of marked list to a coding agent.
 - **Not adopting:** deleted-file recovery, secure erase, sponsor banners, permissions view, cloud-bucket scanning, scan-time pruning.
