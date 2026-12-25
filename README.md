@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/icon.svg" alt="" width="96">
+
 # ShiftTree
 
 **See what is filling your disk.**
