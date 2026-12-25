@@ -58,6 +58,8 @@ impl Vars {
         put("USERPROFILE", moved("profile"));
         put("PROGRAMDATA", Some(places.program_data.clone()));
         put("WINDIR", Some(places.windows.clone()));
+        put("PROGRAMFILES", places.program_files.first().cloned());
+        put("PROGRAMFILES(X86)", places.program_files.last().cloned());
         put(
             "SYSTEMDRIVE",
             std::env::var_os("SystemDrive")
@@ -66,7 +68,7 @@ impl Vars {
         Vars(pairs)
     }
 
-    fn get(&self, name: &str) -> Option<&PathBuf> {
+    pub(crate) fn get(&self, name: &str) -> Option<&PathBuf> {
         let name = name.to_uppercase();
         self.0.iter().find(|(n, _)| *n == name).map(|(_, p)| p)
     }
@@ -86,7 +88,9 @@ pub struct Rule {
     /// (from the parent folder?, names down from there)
     markers: Vec<(bool, Vec<String>)>,
     /// The folder the match is in must be one of these; empty = anywhere.
-    under: Vec<Vec<Glob>>,
+    pub(crate) under: Vec<Vec<Glob>>,
+    /// Matches only folders no installed program seems to own; see [`crate::leftovers`].
+    pub(crate) unowned: bool,
 }
 
 /// A mistake in a rules file.
@@ -133,6 +137,8 @@ struct RawRule {
     markers: Vec<String>,
     #[serde(default)]
     under: Vec<String>,
+    #[serde(default)]
+    unowned: bool,
     command: Option<String>,
 }
 
@@ -197,6 +203,7 @@ impl RuleSet {
                 pattern: Glob::new(&raw.pattern),
                 markers,
                 under,
+                unowned: raw.unowned,
                 id: raw.id,
                 name: raw.name,
                 risk: raw.risk,
@@ -298,7 +305,7 @@ fn location(text: &str, vars: &Vars) -> Result<Vec<Glob>, String> {
 /// A case-insensitive name pattern: `*` any run of characters, `?` one, and as a whole
 /// location component `**` any number of folders.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Glob {
+pub(crate) enum Glob {
     Exact(String),
     Wild(Vec<char>),
     /// `*`: any name.
@@ -442,7 +449,8 @@ impl RuleSets {
         let set: Vec<usize> = (0..rules.rules.len())
             .filter(|&i| {
                 let r = &rules.rules[i];
-                r.under.is_empty() || r.under.iter().any(|u| location_matches(u, key))
+                !r.unowned
+                    && (r.under.is_empty() || r.under.iter().any(|u| location_matches(u, key)))
             })
             .collect();
         if let Some(&id) = self.ids.get(&set) {

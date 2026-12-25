@@ -123,7 +123,7 @@
       </div>
       {#each data.groups as g (g.rule)}
         <div class="trow group" class:on={rule === g.rule} class:dim={g.risk === "dont-touch"}>
-          {#if canTick(g)}
+          {#if canTick(g) && g.risk === "safe"}
             <input
               type="checkbox"
               class="tick"
@@ -132,7 +132,7 @@
               onchange={() => (picks = toggleRule(picks, g))}
             />
           {:else}
-            <span class="tick-space" title={g.command ? "Freed by its own tool, not by ShiftTree" : "Shown only to explain the space"}></span>
+            <span class="tick-space" title={g.command ? "Freed by its own tool, not by ShiftTree" : g.risk === "caution" ? "Open it and tick items one by one" : "Shown only to explain the space"}></span>
           {/if}
           <button
             class="chevron"

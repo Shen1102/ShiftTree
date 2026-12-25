@@ -17,11 +17,13 @@ kind    = "folder"                   # folder | file; leave out for either
 match   = "target"                   # the name; * any characters, ? one; any case
 markers = ["../Cargo.toml"]          # optional: must all exist, inside the match or (../) next to it
 under   = ["%LOCALAPPDATA%\\pip"]    # optional: the folder the match must be in; ** = any folders
+unowned = false                      # optional: see "Leftovers of uninstalled programs"
 command = "cleanmgr"                 # optional: the tool to use; ShiftTree will not delete it itself
 ```
 
 Locations may use `%TEMP%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`,
-`%PROGRAMDATA%`, `%WINDIR%` and `%SYSTEMDRIVE%`, which follow wherever Windows keeps
+`%PROGRAMDATA%`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`, `%WINDIR%` and
+`%SYSTEMDRIVE%`, which follow wherever Windows keeps
 those folders. A location starting with `**\` is on any drive, e.g. `**\steamapps`.
 
 How matches are treated:
@@ -36,6 +38,26 @@ How matches are treated:
 - A Safe match inside a git repository becomes Caution until it is checked that git
   does not track it.
 - Matches with nothing on disk (for example cloud-only files) are skipped.
+
+## Leftovers of uninstalled programs
+
+Windows does not record which program made a folder, so the rule `app-leftovers` (the
+one with `unowned = true`) guesses, and stays silent when in doubt. It looks at the
+folders directly in Program Files, ProgramData, AppData\Local (and its Programs) and
+AppData\Roaming, and suggests one only when all of this holds:
+
+- No installed program, Store app, service, Start menu entry or PATH folder has a name,
+  publisher or location that could fit it. Names of three letters or fewer fit too much.
+- Nothing in it changed for 180 days, nor in a folder of a similar name in another of
+  those places.
+- It is not a folder Windows or many programs share, such as Common Files or dotnet.
+- Nothing in it looks like saved games. AppData\LocalLow is not looked at for the same
+  reason.
+- No other rule found something in it, and all of it could be read.
+
+It needs a Scan of the whole drive, and the list of installed programs. The suggestions
+are always at least Caution, so each has to be ticked by itself. To turn the rule off,
+give a rule with the id `app-leftovers` in your `rules.toml` without `unowned`.
 
 ## How the Cleanup tab orders things
 

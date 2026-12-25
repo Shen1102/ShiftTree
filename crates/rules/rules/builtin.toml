@@ -336,6 +336,26 @@ match   = "WinSxS"
 under   = ["%WINDIR%"]
 command = "DISM /Online /Cleanup-Image /StartComponentCleanup"
 
+# --- Uninstalled programs -------------------------------------------------------
+
+[[rule]]
+id    = "app-leftovers"
+# Not AppData\LocalLow: games keep saves there under names nothing gives away.
+name  = "Maybe left by removed apps"
+risk  = "caution"
+why   = "No installed program seems to own these folders, and nothing in them changed for six months. This is a guess from names and dates: check each one. A portable program, or settings and work you want back after reinstalling something, can look the same."
+kind  = "folder"
+match = "*"
+unowned = true
+under = [
+    "%PROGRAMFILES%",
+    "%PROGRAMFILES(X86)%",
+    "%PROGRAMDATA%",
+    "%LOCALAPPDATA%",
+    "%LOCALAPPDATA%\\Programs",
+    "%APPDATA%",
+]
+
 [[rule]]
 id    = "installer-cache"
 name  = "Windows Installer cache"

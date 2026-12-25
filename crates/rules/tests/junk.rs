@@ -15,6 +15,8 @@ fn vars() -> Vars {
         ("PROGRAMDATA", r"C:\ProgramData"),
         ("WINDIR", r"C:\Windows"),
         ("SYSTEMDRIVE", r"C:\"),
+        ("PROGRAMFILES", r"C:\Program Files"),
+        ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
     ])
 }
 
@@ -348,7 +350,14 @@ fn t1_every_rule_loads_explains_itself_and_has_an_example() {
                 r.id
             );
         }
-        let generic = ["node-modules", "rust-target", "cachedir-tag"].contains(&r.id.as_str());
+        // Tested elsewhere (app-leftovers in tests/leftovers.rs).
+        let generic = [
+            "node-modules",
+            "rust-target",
+            "cachedir-tag",
+            "app-leftovers",
+        ]
+        .contains(&r.id.as_str());
         assert!(
             generic || ex.iter().any(|(id, ..)| *id == r.id),
             "{}: no example",

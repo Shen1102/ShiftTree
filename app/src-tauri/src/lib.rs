@@ -183,7 +183,16 @@ fn suggestions_for(state: &AppState, tree: &Arc<Tree>) -> Arc<Vec<rules::Suggest
         return s.clone();
     }
     let r = rules_of(state);
-    let s = Arc::new(rules::suggest(tree, &r.rules, &r.protected));
+    let mut found = rules::suggest(tree, &r.rules, &r.protected);
+    #[cfg(windows)]
+    {
+        // Looked up each time: programs come and go while ShiftTree is open.
+        let installed = rules::Installed::of_this_computer();
+        let now = u32::try_from(saved::now()).unwrap_or(u32::MAX);
+        let left = rules::leftovers(tree, &r.rules, &r.protected, &installed, &found, now);
+        found.extend(left);
+    }
+    let s = Arc::new(found);
     *lock(&state.suggestions) = Some((Arc::downgrade(tree), s.clone()));
     s
 }
